@@ -14,6 +14,7 @@ import { expandReferences } from './agent/references';
 import { SessionHub } from './agent/session-hub';
 import { createSpawnAgentTool, Slots, SPAWN_AGENT_NAME } from './agent/subagent';
 import { ContextManager } from './context/context-manager';
+import { connectOnce } from './mcp/connect-once';
 import { desktopHttp, openInBrowser } from './mcp/loopback';
 import { apiKeySecretId, McpManager } from './mcp/mcp-manager';
 import { clientSecretId, OAUTH_PROTOCOL_ACTION, serverIdFromState } from './mcp/oauth-provider';
@@ -51,7 +52,7 @@ import { createWebDavTools, WEBDAV_GROUP } from './webdav/webdav-tools';
 /** Device-local: this device's id, and the hand-overs it already took (LIB-FEAT-234). */
 const DEVICE_ID_KEY = 'librarian-device-id';
 const TAKEN_HANDOFFS_KEY = 'librarian-taken-handoffs';
-/** How long a turn waits for the MCP servers to list their tools. */
+/** How long after the MCP servers began to connect a turn still waits for their tools. */
 const MCP_WAIT_MS = 10_000;
 
 export default class LibrarianPlugin extends Plugin {
@@ -79,7 +80,17 @@ export default class LibrarianPlugin extends Plugin {
 	/** How long each part of the start took (issue #100). */
 	readonly startup = new StartupLog();
 	private secretsOpened: Promise<void> | null = null;
-	private mcpConnected: Promise<void> | null = null;
+	/**
+	 * The MCP servers' connection, with the keys and sign-ins the sealed settings bring to this
+	 * device. A chat or the settings opening starts it, not the app's start (issue #100).
+	 */
+	private readonly mcpFirstUse = connectOnce(
+		() =>
+			this.openSecrets()
+				.then(() => this.startup.time('mcpConnect', () => this.mcp.connectAll()))
+				.finally(() => this.startup.report()),
+		MCP_WAIT_MS,
+	);
 
 	/** The runtime of the chat used last; the commands and the e2e scripts talk to it. */
 	get controller(): AgentController {
@@ -350,7 +361,7 @@ export default class LibrarianPlugin extends Plugin {
 					return skillsSection(listed, deferred);
 				},
 				agentDefinition: (name) => this.agentDefs.get(name),
-				toolsReady: () => this.mcpTools(),
+				toolsReady: () => this.mcpFirstUse.ready(),
 				hiddenFilesChanged: rescanHidden,
 				registeredTools: () => registry.entries().map((e) => e.tool),
 				readsOnly: (name) =>
@@ -535,24 +546,9 @@ export default class LibrarianPlugin extends Plugin {
 		return this.secretsOpened;
 	}
 
-	/**
-	 * Connects the MCP servers, once per run, with the keys and sign-ins the sealed settings bring
-	 * to this device. A chat or the settings opening starts it, not the app's start (issue #100).
-	 */
+	/** Connects the MCP servers, once per run. */
 	connectMcp(): Promise<void> {
-		this.mcpConnected ??= this.openSecrets()
-			.then(() => this.startup.time('mcpConnect', () => this.mcp.connectAll()))
-			.catch((error) => console.error(error))
-			.then(() => this.startup.report());
-		return this.mcpConnected;
-	}
-
-	/**
-	 * A turn takes its tools when it starts, so it waits for the servers, but not for one that
-	 * does not answer.
-	 */
-	private mcpTools(): Promise<void> {
-		return Promise.race([this.connectMcp(), sleep(MCP_WAIT_MS)]);
+		return this.mcpFirstUse.start();
 	}
 
 	onunload() {

@@ -191,7 +191,7 @@ export class SecretStore {
 	private settle(bundle: Map<string, string> | null, state: SyncState): SyncState {
 		this.bundle = bundle;
 		this.state = state;
-		// Keys of a passphrase that is gone, or that does not open the bundle, are not kept.
+		// The derived keys go each time this device turns out locked or without a passphrase.
 		if (state !== 'on') forgetKeys();
 		for (const listener of this.listeners) listener();
 		return state;

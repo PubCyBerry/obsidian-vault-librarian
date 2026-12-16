@@ -1384,7 +1384,6 @@ export class LibrarianSettingTab extends PluginSettingTab {
 		};
 	}
 
-	/** Shows or hides the execution and listing choices; one switch for this page and the other. */
 	/**
 	 * A row of a page that shows the servers' state or tools: drawing it connects them, which
 	 * the app's start no longer does (issue #100).
@@ -1399,6 +1398,7 @@ export class LibrarianSettingTab extends PluginSettingTab {
 		};
 	}
 
+	/** Shows or hides the execution and listing choices; one switch for this page and the other. */
 	private advancedRow(name: string, desc: string): Row {
 		return {
 			name,

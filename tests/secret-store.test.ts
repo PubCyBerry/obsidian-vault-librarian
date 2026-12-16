@@ -72,6 +72,21 @@ describe('sealing (LIB-TEST-235)', () => {
 		}
 	});
 
+	it('never seals with the salt of a value the passphrase did not open (issue #100)', async () => {
+		forgetKeys();
+		// Anyone who can write to the synced folder can leave a value with a salt of their choosing.
+		const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
+		const planted = b64(new Uint8Array(16).fill(0x41));
+		const forged = `enc1.${planted}.${b64(new Uint8Array(12))}.${b64(new Uint8Array(32))}`;
+		await expect(decrypt(forged, 'pass')).rejects.toThrow();
+		const sealed = await encrypt('hello', 'pass');
+		expect(sealed.split('.')[1]).not.toBe(planted);
+		// The salt it made itself is the one it keeps, also after another value failed to open.
+		await expect(decrypt(forged, 'pass')).rejects.toThrow();
+		expect((await encrypt('again', 'pass')).split('.')[1]).toBe(sealed.split('.')[1]);
+		forgetKeys();
+	});
+
 	it('says what is wrong with a value that is not sealed or lacks a part', async () => {
 		const sealed = await encrypt('hello', 'pass');
 		await expect(decrypt('hello', 'pass')).rejects.toThrow('Not a sealed value.');

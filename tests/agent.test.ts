@@ -243,12 +243,12 @@ describe('agent loop through Pi (LIB-TEST-030, LIB-TEST-038, LIB-TEST-088)', () 
 		expect(h.controller.findReadLine('notes/a.md', 2)).toBe('beta');
 	});
 
-	it('waits for the MCP servers before a turn takes its tools, and sends nothing after Stop (issue #100)', async () => {
+	it('waits for the MCP servers before a turn takes its tools (issue #100)', async () => {
 		const noop = () => {};
 		let connected = noop;
 		const waited: number[] = [];
 		const h: Harness = harness(
-			[{ text: 'ok' }, { text: 'ok' }],
+			[{ text: 'ok' }],
 			{},
 			{},
 			{
@@ -268,15 +268,23 @@ describe('agent loop through Pi (LIB-TEST-030, LIB-TEST-038, LIB-TEST-088)', () 
 		await sent;
 		expect(waited).toEqual([0]);
 		expect(h.requests).toHaveLength(1);
+	});
 
-		// Stop pressed while the servers connect: the turn does not go out.
-		connected = noop;
-		const second = h.controller.send('again');
-		await vi.waitFor(() => expect(connected).not.toBe(noop));
+	it('Stop and a session switch end the wait for a server that never answers (issue #100)', async () => {
+		const toolsReady = vi.fn(() => new Promise<void>(() => {}));
+		const h = harness([{ text: 'ok' }], {}, {}, { toolsReady });
+		const sent = h.controller.send('hello');
+		await vi.waitFor(() => expect(toolsReady).toHaveBeenCalledTimes(1));
 		h.controller.stop();
-		connected();
-		await second;
-		expect(h.requests).toHaveLength(1);
+		await sent;
+		expect(h.controller.isRunning).toBe(false);
+
+		const again = h.controller.send('again');
+		await vi.waitFor(() => expect(toolsReady).toHaveBeenCalledTimes(2));
+		await h.controller.newSession();
+		await again;
+		// Neither turn went to the model.
+		expect(h.requests).toHaveLength(0);
 	});
 
 	it('LIB-TEST-038/039: AGENTS.md is skipped when disabled, missing or empty and custom prompt sits below it', async () => {
