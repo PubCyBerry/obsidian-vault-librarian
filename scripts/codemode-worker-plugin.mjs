@@ -30,7 +30,10 @@ export const codemodeWorker = {
 		build.onLoad({ filter: /.*/, namespace: 'codemode-worker' }, async () => ({
 			contents: await buildCodemodeWorker({
 				absWorkingDir: build.initialOptions.absWorkingDir,
+				// As main.js is written: its names are kept (issue #100).
 				minify: build.initialOptions.minify,
+				minifyWhitespace: build.initialOptions.minifyWhitespace,
+				minifySyntax: build.initialOptions.minifySyntax,
 			}),
 			loader: 'text',
 		}));
