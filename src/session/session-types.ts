@@ -1,3 +1,4 @@
+import type { NestedToolCallRecord } from '@earendil-works/pi-ai';
 import type { ThinkingLevel } from '../types';
 
 export interface SessionMetadata {
@@ -128,6 +129,11 @@ export type SessionEvent =
 			agentSession?: string;
 			/** read: the pictures the result showed the model, by path (LIB-FEAT-303). */
 			images?: string[];
+			/**
+			 * codemode: the calls its script made, without their results (LIB-FEAT-333). Their
+			 * approvals and snapshots are events of their own, under each call's `id`.
+			 */
+			nestedCalls?: NestedToolCallRecord[];
 	  }
 	| {
 			t: string;

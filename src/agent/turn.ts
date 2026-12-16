@@ -1,4 +1,4 @@
-import type { AssistantMessage, TextContent } from '@earendil-works/pi-ai';
+import type { AssistantMessage, NestedToolCallRecord, TextContent } from '@earendil-works/pi-ai';
 import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow';
 import type { ResponsesReplay, StoredToolCall, StoredUsage } from '../session/session-types';
 import { RESPONSES_API } from '../types';
@@ -143,6 +143,14 @@ export function resultImages(m: { details?: unknown }): { images?: string[] } {
 	return Array.isArray(images) && images.length
 		? { images: images.filter((p): p is string => typeof p === 'string') }
 		: {};
+}
+
+/** The calls a codemode script made, as its tool recorded them, for the session log. */
+export function resultNestedCalls(m: { details?: unknown }): {
+	nestedCalls?: NestedToolCallRecord[];
+} {
+	const calls = (m.details as { nestedCalls?: NestedToolCallRecord[] } | undefined)?.nestedCalls;
+	return Array.isArray(calls) && calls.length ? { nestedCalls: calls } : {};
 }
 
 export function messageOf(error: unknown): string {

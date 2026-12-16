@@ -1,3 +1,4 @@
+import type { NestedToolCallRecord } from '@earendil-works/pi-ai';
 import { setIcon } from 'obsidian';
 import type { ToolCardStatus } from '../agent/agent-controller';
 import { alwaysAsksFor } from '../permissions/tool-permission-manager';
@@ -34,6 +35,7 @@ const TOOL_ICONS: Record<string, string> = {
 	webdav_download: 'download',
 	webdav_upload: 'upload',
 	bash: 'square-terminal',
+	codemode: 'braces',
 	spawn_agent: 'bot',
 };
 
@@ -176,12 +178,13 @@ export function describeCall(
 				outcome: counted(count('files'), 'file'),
 			};
 		}
-		case 'bash': {
+		case 'bash':
+		case 'codemode': {
 			// Its result is the output as text: the first line, and how much more there is.
 			const output = (result ?? '').split('\n').filter((l) => l.trim());
 			const more = output.length > 1 ? `, ${counted(output.length - 1, 'more line')}` : '';
 			return {
-				gist: short(firstLine(str(args.command))),
+				gist: short(firstLine(str(name === 'bash' ? args.command : args.code))),
 				outcome: output.length ? `${short(output[0], 80)}${more}` : '',
 			};
 		}
@@ -201,7 +204,7 @@ export function summarizeCall(
 	result: string | null,
 ): string {
 	const { gist, outcome } = describeCall(name, args, result);
-	const vaultTool = shapeOf(name) in TOOL_ICONS && name !== 'bash';
+	const vaultTool = shapeOf(name) in TOOL_ICONS && name !== 'bash' && name !== 'codemode';
 	return vaultTool && !result?.startsWith('Error:') && outcome
 		? [gist, outcome].filter(Boolean).join(', ')
 		: gist || outcome;
@@ -276,6 +279,22 @@ export interface ToolCardData {
 	result: string | null;
 	truncated: boolean;
 	existingLength?: number;
+	/** codemode: the calls its script made (LIB-FEAT-333). */
+	nested?: readonly NestedToolCallRecord[];
+}
+
+/** A call a script made, as the timeline names one: `name(what it was given)`, and how it failed. */
+export function nestedLine(call: NestedToolCallRecord): string {
+	const gist = call.arguments
+		? describeCall(call.name, call.arguments, null).gist
+		: `${call.argumentsBytes ?? 0} bytes of arguments`;
+	const failed =
+		call.status === 'error'
+			? `  failed: ${(call.error ?? '').split('\n')[0]}`
+			: call.status === 'unfinished'
+				? '  not finished when the script ended'
+				: '';
+	return `${call.name}(${gist})${failed}`;
 }
 
 /** Preview of a write, or before/after of an edit. Shared by the tool card and the approval card. */
@@ -340,6 +359,13 @@ export function renderToolDetails(body: HTMLElement, data: ToolCardData): void {
 	} else if (data.name === 'bash') {
 		body.createDiv({ cls: 'librarian-tool-label', text: 'Command' });
 		body.createEl('pre', { text: str(data.args.command) });
+	} else if (data.name === 'codemode') {
+		body.createDiv({ cls: 'librarian-tool-label', text: 'Script' });
+		body.createEl('pre', { text: str(data.args.code) });
+		if (data.nested?.length) {
+			body.createDiv({ cls: 'librarian-tool-label', text: 'Tool calls' });
+			body.createEl('pre', { text: data.nested.map(nestedLine).join('\n') });
+		}
 	} else {
 		body.createDiv({ cls: 'librarian-tool-label', text: 'Arguments' });
 		body.createEl('pre', { text: shownArgs(data.name, data.args) });
@@ -408,6 +434,7 @@ export function renderApprovalCard(
 	const shape = shapeOf(name);
 	if (isChange(shape, args)) renderChangePreview(body, shape, args, existingLength);
 	else if (name === 'bash') body.createEl('pre', { text: str(args.command) });
+	else if (name === 'codemode') body.createEl('pre', { text: str(args.code) });
 	else if (name === 'spawn_agent') {
 		// What the agent would be asked to do, as the main agent wrote it.
 		const agent = str(args.agent) || 'general-purpose';

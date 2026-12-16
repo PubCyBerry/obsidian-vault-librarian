@@ -20,6 +20,7 @@ import { apiKeySecretId, McpManager } from './mcp/mcp-manager';
 import { clientSecretId, OAUTH_PROTOCOL_ACTION, serverIdFromState } from './mcp/oauth-provider';
 import { adapterSignInFiles, SharedSignIns } from './mcp/shared-signin';
 import {
+	CODEMODE_GROUP,
 	READ_ONLY_TOOL_NAMES,
 	SHELL_GROUP,
 	ToolPermissionManager,
@@ -40,6 +41,7 @@ import {
 } from './skills/skill-manager';
 import { StartupLog } from './startup-log';
 import { SecretStore } from './storage/secret-store';
+import { createCodemodeTool } from './tools/codemode';
 import { isAgentsPath, isSkillsPath } from './tools/path-policy';
 import { createVaultTools, resultBudget, type ToolDeps } from './tools/registry';
 import { ToolRegistry } from './tools/tool-registry';
@@ -175,6 +177,7 @@ export default class LibrarianPlugin extends Plugin {
 		this.permissions.attachExtras(
 			() => [
 				SHELL_GROUP,
+				CODEMODE_GROUP,
 				...this.mcp.groups(),
 				...(this.webdavOn() ? [WEBDAV_GROUP] : []),
 				...skillGroups(this.skills.skills),
@@ -303,6 +306,7 @@ export default class LibrarianPlugin extends Plugin {
 					return [
 						...createVaultTools(vaultDeps),
 						createShellTool(shell),
+						createCodemodeTool({ host: (id) => controller.scriptHost(id) }),
 						// With the agents it can start listed in its description.
 						...(agents.length
 							? [

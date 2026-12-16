@@ -34,12 +34,14 @@ import type { TransportRouter } from '../src/provider/transport';
 import { SessionManager } from '../src/session/session-manager';
 import { SkillManager } from '../src/skills/skill-manager';
 import { SecretStore } from '../src/storage/secret-store';
+import { createCodemodeTool } from '../src/tools/codemode';
 import { isAgentsPath, isSkillsPath } from '../src/tools/path-policy';
 import { createVaultTools } from '../src/tools/registry';
 import { mergeSettings, newModel, newProvider, type ToolPermission } from '../src/types';
 import { agentResultOf, storedRow } from '../src/ui/agent-rows';
 import { groupRuns } from '../src/ui/work-log';
 import { FakeApp } from './fake-app';
+import { quickjs } from './quickjs';
 import { isTitleRequest, type ScriptedTurn, scriptedStream } from './scripted-stream';
 
 /** The run a request is for: a sub-agent's system prompt names its title, the main agent's none. */
@@ -89,6 +91,7 @@ function harness(
 	files: Record<string, string> = {},
 	/** Places shared with another harness, as every session of a device shares them (LIB-FEAT-274). */
 	agentSlots?: Slots,
+	codemode = false,
 ) {
 	const app = new FakeApp();
 	app.vault.seed('notes/a.md', 'alpha\nbeta');
@@ -197,6 +200,9 @@ function harness(
 		tools: () => [
 			...vault(),
 			createSpawnAgentTool(defs.agents, (id, args) => controller.runSubagent(id, args)),
+			...(codemode
+				? [createCodemodeTool({ host: (id) => controller.scriptHost(id), wasm: quickjs })]
+				: []),
 		],
 		skillCatalog: () => '',
 		nestedAgentsMd: new NestedAgentsMd({
@@ -707,6 +713,77 @@ describe('agent definitions (LIB-TEST-270)', () => {
 			content: { text: string }[];
 		};
 		expect(refusal.content[0]!.text).toMatch(/may not ask for approval/);
+		expect(h.app.vault.text('notes/q.md')).toBeUndefined();
+	});
+
+	it("a script in a sub-agent has that agent's tools and limits, not the main agent's (LIB-TEST-334)", async () => {
+		const quiet = '---\nname: quiet\ndescription: Never asks.\npermissionMode: dontAsk\n---\n';
+		const narrow = '---\nname: narrow\ndescription: Reads.\ntools: read, codemode\n---\n';
+		const write = `await tools.write({ path: 'notes/q.md', content: 'q' }); return 'written';`;
+		const h = harness(
+			{
+				main: [
+					{
+						toolCalls: [
+							spawn('look', 'Look around.', { agent: 'explore' }),
+							spawn('try', 'Write a note.', { agent: 'quiet' }),
+							spawn('peek', 'Write a note.', { agent: 'narrow' }),
+						],
+					},
+					{ text: 'ok' },
+				],
+				look: [{ text: 'Seen.' }],
+				try: [
+					{ toolCalls: [{ name: 'codemode', args: { code: write } }] },
+					{ text: 'Could not write.' },
+				],
+				peek: [
+					{
+						toolCalls: [
+							{
+								name: 'codemode',
+								args: { code: 'return ALL_TOOLS.map((t) => t.name);' },
+							},
+							{ name: 'codemode', args: { code: write } },
+						],
+					},
+					{ text: 'Could not write.' },
+				],
+			},
+			{
+				write: 'approval_required',
+				'agent:quiet': 'always_allow',
+				'agent:narrow': 'always_allow',
+			},
+			{},
+			{ '.agents/agents/quiet.md': quiet, '.agents/agents/narrow.md': narrow },
+			undefined,
+			true,
+		);
+		await h.defs.scan();
+		const asked: string[] = [];
+		h.controller.subscribe((e) => {
+			if (e.type === 'approval' && e.request) {
+				asked.push(e.request.permissionKey);
+				queueMicrotask(() => e.request!.resolve('approve'));
+			}
+		});
+		await h.controller.send('go');
+		const results = (run: string) =>
+			h.requests[run]![1]!.messages.flatMap((m) =>
+				m.role === 'toolResult' ? [(m.content as { text: string }[])[0]!.text] : [],
+			);
+		// An agent that only reads gets no scripts: a script is not a tool that only reads.
+		expect(declared(h.requests.look![0]!)).not.toContain('codemode');
+		expect(declared(h.requests.try![0]!)).toContain('codemode');
+		// One that may not ask is refused inside its script as it is outside one.
+		expect(results('try')[0]).toMatch(
+			/Script failed: Error: The quiet agent may not ask for approval/,
+		);
+		// One with a tool list reaches no tool outside it through a script.
+		expect(results('peek')[0]).toBe('["read"]');
+		expect(results('peek')[1]).toMatch(/Script failed: TypeError/);
+		expect(asked).toEqual([]);
 		expect(h.app.vault.text('notes/q.md')).toBeUndefined();
 	});
 

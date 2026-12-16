@@ -89,6 +89,8 @@ const context = await esbuild.context({
 		...builtinModules,
 	],
 	plugins: [providerEnvStub, ajvStub, zlibStub],
+	// QuickJS for codemode scripts goes into main.js, the one file a plugin ships as code.
+	loader: { '.wasm': 'binary' },
 	define: { 'process.env.NODE_ENV': prod ? '"production"' : '"development"' },
 	format: 'cjs',
 	target: 'es2021',

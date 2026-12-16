@@ -625,6 +625,7 @@ export class ConversationPane {
 							status: status(call.id) ?? shown,
 							result: result?.content ?? null,
 							truncated: result?.truncated ?? false,
+							nested: result?.nestedCalls,
 						})),
 					);
 				}
@@ -698,8 +699,12 @@ export class ConversationPane {
 			return {
 				icon: toolIcon(d.name),
 				title: d.name || 'Tool call',
-				// A bash call's summary is its command, which the Command section already shows.
-				subtitle: d.name === 'bash' ? undefined : summarizeCall(d.name, d.args, d.result),
+				// A bash call's summary is its command, which the Command section already shows; a
+				// script's is its first line.
+				subtitle:
+					d.name === 'bash' || d.name === 'codemode'
+						? undefined
+						: summarizeCall(d.name, d.args, d.result),
 				status: { text: STATUS_LABELS[d.status], cls: `is-${d.status}` },
 				live: d.status === 'pending' || d.status === 'running',
 				body: (el) => renderToolDetails(el, d),

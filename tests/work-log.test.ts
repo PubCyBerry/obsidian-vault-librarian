@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import type { IndexedEvent, SessionEvent } from '../src/session/session-types';
-import { describeCall, readableResult, summarizeCall } from '../src/ui/cards';
+import { describeCall, nestedLine, readableResult, summarizeCall } from '../src/ui/cards';
 import {
 	compactCount,
 	firstLine,
@@ -166,6 +166,31 @@ describe('work log (LIB-TEST-253)', () => {
 		// The popover's summary line is unchanged for the tools it knew.
 		expect(summarizeCall('grep', { query: 'x' }, '{"matches":[1,2]}')).toBe('x, 2 matches');
 		expect(summarizeCall('bash', { command: 'ls -la' }, 'total 3')).toBe('ls -la');
+		// A script reads as a command does: its first line over the first line it gave (LIB-TEST-334).
+		expect(
+			describeCall('codemode', { code: 'const n = 1;\nreturn n;' }, '1\n[rules]\nmore'),
+		).toEqual({ gist: 'const n = 1;', outcome: '1, 2 more lines' });
+		expect(summarizeCall('codemode', { code: 'return 1;' }, '1')).toBe('return 1;');
+		// What it called is listed in its popover, each call as the timeline would name it.
+		const nested = {
+			id: 'c:1',
+			name: 'read',
+			arguments: { path: 'a.md' },
+			status: 'ok' as const,
+		};
+		expect(nestedLine(nested)).toBe('read(a.md)');
+		expect(
+			nestedLine({
+				id: 'c:2',
+				name: 'write',
+				argumentsBytes: 5028,
+				status: 'error',
+				error: 'No\nmore',
+			}),
+		).toBe('write(5028 bytes of arguments)  failed: No');
+		expect(nestedLine({ ...nested, status: 'unfinished' })).toBe(
+			'read(a.md)  not finished when the script ended',
+		);
 	});
 
 	it('picks the header words and the orb by what the agent does (LIB-TEST-309, LIB-TEST-322)', () => {

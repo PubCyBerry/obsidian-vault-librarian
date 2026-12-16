@@ -40,6 +40,7 @@ import {
 	messageOf,
 	RETRY_DELAY_MS,
 	resultImages,
+	resultNestedCalls,
 	rewriteProviderError,
 	textOf,
 	withErrorPrefix,
@@ -62,6 +63,8 @@ export class SubagentRunner {
 	private readonly slots: Slots;
 	/** Which sub-agent made a call, for the approvals its shell commands ask for. */
 	private readonly callOwner = new Map<string, SubagentState>();
+	/** The Pi agent each sub-agent runs as, for the calls a script makes inside it. */
+	private readonly piAgents = new WeakMap<SubagentState, Agent>();
 	/** The agents at work, each by the promise of its end. */
 	private readonly working = new Set<Promise<void>>();
 	/** Agents that ended and whose word has not reached the main agent yet (LIB-FEAT-311). */
@@ -82,6 +85,12 @@ export class SubagentRunner {
 	/** The sub-agent that made a call, for a shell command asking from inside it. */
 	ownerOf(toolCallId: string): SubagentState | undefined {
 		return this.callOwner.get(toolCallId);
+	}
+
+	/** The Pi agent of the sub-agent that made a call; undefined for a call of the main agent. */
+	piAgentOf(toolCallId: string): Agent | undefined {
+		const state = this.callOwner.get(toolCallId);
+		return state && this.piAgents.get(state);
 	}
 
 	private emitAgent(state: SubagentState): void {
@@ -396,6 +405,7 @@ export class SubagentRunner {
 				context: { messages: ctx.context.messages, tools: tools() },
 			}),
 		});
+		this.piAgents.set(state, agent);
 		agent.subscribe(async (event) => {
 			if (event.type === 'turn_start') requestStart = Date.now();
 			else if (
@@ -550,6 +560,7 @@ export class SubagentRunner {
 				content: withErrorPrefix(textOf(m.content), m.isError),
 				truncated: this.c.truncatedResults.delete(m.toolCallId),
 				...resultImages(m),
+				...resultNestedCalls(m),
 			});
 		}
 	}
