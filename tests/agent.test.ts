@@ -667,6 +667,12 @@ describe('guards', () => {
 		expect(h.app.vault.text('notes/two.md')).toBeUndefined();
 		expect(h.requests).toHaveLength(1);
 		expect(h.controller.state).toBe('idle');
+		// Pi answers the call that never started, so the next request has no call without a result.
+		const results = (await sessions(h)).filter((e) => e.type === 'tool_result');
+		expect(results.map((e) => [e.ok, e.content])).toEqual([
+			[true, expect.stringContaining('notes/one.md')],
+			[false, 'Error: Operation aborted'],
+		]);
 	});
 
 	it('LIB-TEST-025: without a key on this device no request goes out', async () => {

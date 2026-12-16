@@ -31,7 +31,7 @@ interface CatalogModel {
 
 /**
  * Pi's model lists for the providers whose /models gives a name and nothing else, by the host of
- * their own API (LIB-FEAT-246). About 57 KB together; OpenRouter tells its own details.
+ * their own API (LIB-FEAT-246). About 55 KB together; OpenRouter tells its own details.
  */
 const CATALOGS: { host: RegExp; models: Record<string, CatalogModel> }[] = [
 	{ host: /(^|\.)api\.openai\.com$/, models: OPENAI_MODELS },
@@ -47,7 +47,7 @@ const bare = (id: string) => id.slice(id.lastIndexOf('/') + 1).toLowerCase();
 
 /**
  * Open-weight models by the Hugging Face name a self-hosted server (vLLM, Ollama) serves them
- * under, often without the owner or in other letter case (LIB-FEAT-292). About 35 KB.
+ * under, often without the owner or in other letter case (LIB-FEAT-292). About 39 KB.
  */
 const OPEN_WEIGHTS = new Map<string, CatalogModel>(
 	Object.entries(HUGGINGFACE_MODELS as Record<string, CatalogModel>).map(([id, m]) => [

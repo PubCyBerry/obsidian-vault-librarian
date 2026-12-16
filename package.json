@@ -39,8 +39,8 @@
 		"vitest": "^5.1.1"
 	},
 	"dependencies": {
-		"@earendil-works/pi-agent-core": "1.5.2",
-		"@earendil-works/pi-ai": "1.5.2",
+		"@earendil-works/pi-agent-core": "1.10.0",
+		"@earendil-works/pi-ai": "1.10.0",
 		"@modelcontextprotocol/sdk": "1.32.2",
 		"just-bash": "3.6.1",
 		"thinking-orbs": "0.3.2",

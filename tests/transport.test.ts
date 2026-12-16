@@ -675,15 +675,16 @@ describe('auto transport while the app is away (LIB-TEST-148)', () => {
 		requestUrlMock.impl = null;
 	});
 
-	async function failOnce(visibility: 'hidden' | 'visible') {
+	async function failOnce(
+		visibility: 'hidden' | 'visible',
+		fetch: () => Promise<Response> = async () => {
+			throw new TypeError('Failed to fetch');
+		},
+	) {
 		g.document = { visibilityState: visibility };
 		Platform.isMobile = true;
 		noteVisibility();
-		g.window = {
-			fetch: async () => {
-				throw new TypeError('Failed to fetch');
-			},
-		};
+		g.window = { fetch };
 		let urlCalls = 0;
 		requestUrlMock.impl = async () => {
 			urlCalls++;
@@ -718,5 +719,20 @@ describe('auto transport while the app is away (LIB-TEST-148)', () => {
 		const front = await failOnce('visible');
 		expect(front.urlCalls).toBe(1);
 		expect(front.fellBack).toBe(true);
+	});
+
+	it("a server's error is an answer: no fallback, whatever its text says", async () => {
+		const refused = await failOnce(
+			'visible',
+			async () =>
+				new Response('{"error":{"message":"Failed to fetch"}}', {
+					status: 401,
+					headers: { 'content-type': 'application/json' },
+				}),
+		);
+		expect(refused.result.stopReason).toBe('error');
+		expect(refused.result.errorMessage).toContain('HTTP 401 received');
+		expect(refused.urlCalls).toBe(0);
+		expect(refused.fellBack).toBe(false);
 	});
 });
