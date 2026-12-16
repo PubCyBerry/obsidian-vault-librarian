@@ -1,6 +1,6 @@
 import type { App } from 'obsidian';
-import { describe, expect, it } from 'vitest';
-import { decrypt, encrypt } from '../src/storage/crypto';
+import { describe, expect, it, vi } from 'vitest';
+import { decrypt, encrypt, forgetKeys } from '../src/storage/crypto';
 import { PASSPHRASE_ID, SecretStore, SHARED_PASSPHRASE_ID } from '../src/storage/secret-store';
 import { FakeApp } from './fake-app';
 
@@ -31,8 +31,45 @@ describe('sealing (LIB-TEST-235)', () => {
 		expect(sealed).toMatch(/^enc1\.[\w-]+\.[\w-]+\.[\w-]+$/);
 		expect(await decrypt(sealed, 'pass')).toBe('hello');
 		await expect(decrypt(sealed, 'other')).rejects.toThrow();
-		// A fresh salt and IV every time.
+		// A fresh IV every time.
 		expect(await encrypt('hello', 'pass')).not.toBe(sealed);
+	});
+
+	it('derives a key once per passphrase and salt, and seals with the salt it has (issue #100)', async () => {
+		forgetKeys();
+		const derive = vi.spyOn(crypto.subtle, 'deriveKey');
+		try {
+			const first = await encrypt('a', 'pass');
+			expect(await decrypt(first, 'pass')).toBe('a');
+			const second = await encrypt('b', 'pass');
+			const [, salt, iv] = first.split('.');
+			expect(second.split('.')[1]).toBe(salt);
+			expect(second.split('.')[2]).not.toBe(iv);
+			expect(await decrypt(second, 'pass')).toBe('b');
+			expect(derive).toHaveBeenCalledTimes(1);
+
+			// Another passphrase takes the place of the first, whose keys are derived again.
+			await expect(decrypt(first, 'other')).rejects.toThrow();
+			expect(derive).toHaveBeenCalledTimes(2);
+			expect(await decrypt(first, 'pass')).toBe('a');
+			expect(derive).toHaveBeenCalledTimes(3);
+			expect(await decrypt(first, 'pass')).toBe('a');
+			expect(derive).toHaveBeenCalledTimes(3);
+
+			forgetKeys();
+			expect(await decrypt(first, 'pass')).toBe('a');
+			expect(derive).toHaveBeenCalledTimes(4);
+			// A value with a salt of its own, as an earlier version sealed it, costs a derivation more.
+			forgetKeys();
+			const foreign = await encrypt('c', 'pass');
+			forgetKeys();
+			await decrypt(first, 'pass');
+			expect(await decrypt(foreign, 'pass')).toBe('c');
+			expect(await decrypt(foreign, 'pass')).toBe('c');
+			expect(derive).toHaveBeenCalledTimes(7);
+		} finally {
+			derive.mockRestore();
+		}
 	});
 
 	it('says what is wrong with a value that is not sealed or lacks a part', async () => {
@@ -99,6 +136,28 @@ describe('secrets sealed for other devices (LIB-TEST-235)', () => {
 		await phone.store.unlock();
 		expect(phone.store.get(KEY)).toBe('');
 		expect(phone.app.secretStorage.getSecret(KEY)).toBe('');
+	});
+
+	it('opens the bundle again without deriving, and forgets the keys of a passphrase that does not open it (issue #100)', async () => {
+		const { device } = devices();
+		const desktop = device();
+		desktop.store.set(KEY, 'k');
+		await desktop.store.setPassphrase('right');
+		const derive = vi.spyOn(crypto.subtle, 'deriveKey');
+		try {
+			expect(await desktop.store.unlock()).toBe('on');
+			expect(await desktop.store.unseal((await desktop.store.seal('text'))!)).toBe('text');
+			expect(derive).toHaveBeenCalledTimes(0);
+
+			const tablet = device();
+			tablet.app.secretStorage.setSecret(PASSPHRASE_ID, 'wrong');
+			expect(await tablet.store.unlock()).toBe('locked');
+			expect(derive).toHaveBeenCalledTimes(1);
+			expect(await tablet.store.unlock()).toBe('locked');
+			expect(derive).toHaveBeenCalledTimes(2);
+		} finally {
+			derive.mockRestore();
+		}
 	});
 
 	it('keeps a passphrase that does not open the bundle out of the keychain', async () => {

@@ -48,7 +48,12 @@ function harness(
 	turns: ScriptedTurn[],
 	perms: Partial<Record<string, ToolPermission>> = {},
 	extra: Record<string, unknown> = {},
-	opts: { script?: boolean; seed?: Record<string, string>; title?: string } = {},
+	opts: {
+		script?: boolean;
+		seed?: Record<string, string>;
+		title?: string;
+		toolsReady?: () => Promise<void>;
+	} = {},
 ): Harness {
 	const app = new FakeApp();
 	app.vault.seed('AGENTS.md', 'Answer in Korean.');
@@ -126,6 +131,7 @@ function harness(
 			});
 			return [...vault, createShellTool(shell)];
 		},
+		toolsReady: opts.toolsReady,
 		skillCatalog: () => '',
 		nestedAgentsMd: new NestedAgentsMd({
 			vault: async (folder) => app.vault.text(`${folder}/AGENTS.md`) ?? null,
@@ -235,6 +241,42 @@ describe('agent loop through Pi (LIB-TEST-030, LIB-TEST-038, LIB-TEST-088)', () 
 		expect(h.controller.state).toBe('idle');
 		expect(h.controller.usage?.usedTokens).toBeGreaterThan(300);
 		expect(h.controller.findReadLine('notes/a.md', 2)).toBe('beta');
+	});
+
+	it('waits for the MCP servers before a turn takes its tools, and sends nothing after Stop (issue #100)', async () => {
+		const noop = () => {};
+		let connected = noop;
+		const waited: number[] = [];
+		const h: Harness = harness(
+			[{ text: 'ok' }, { text: 'ok' }],
+			{},
+			{},
+			{
+				toolsReady: () =>
+					new Promise<void>((resolve) => {
+						connected = () => {
+							waited.push(h.requests.length);
+							resolve();
+						};
+					}),
+			},
+		);
+		const sent = h.controller.send('hello');
+		await vi.waitFor(() => expect(connected).not.toBe(noop));
+		expect(h.requests).toHaveLength(0);
+		connected();
+		await sent;
+		expect(waited).toEqual([0]);
+		expect(h.requests).toHaveLength(1);
+
+		// Stop pressed while the servers connect: the turn does not go out.
+		connected = noop;
+		const second = h.controller.send('again');
+		await vi.waitFor(() => expect(connected).not.toBe(noop));
+		h.controller.stop();
+		connected();
+		await second;
+		expect(h.requests).toHaveLength(1);
 	});
 
 	it('LIB-TEST-038/039: AGENTS.md is skipped when disabled, missing or empty and custom prompt sits below it', async () => {
