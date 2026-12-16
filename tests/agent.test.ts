@@ -1,3 +1,4 @@
+import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { App } from 'obsidian';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -22,6 +23,7 @@ import { createShellTool, ShellSession } from '../src/shell/shell-tool';
 import { SecretStore } from '../src/storage/secret-store';
 import { createCodemodeTool } from '../src/tools/codemode';
 import { createVaultTools } from '../src/tools/registry';
+import { ToolRegistry } from '../src/tools/tool-registry';
 import {
 	type LibrarianSettings,
 	mergeSettings,
@@ -31,7 +33,7 @@ import {
 } from '../src/types';
 import { FakeApp } from './fake-app';
 import { Platform } from './obsidian-stub';
-import { quickjs } from './quickjs';
+import { nodeScriptWorker } from './script-worker';
 import { type ScriptedTurn, scriptedStream } from './scripted-stream';
 
 interface Harness {
@@ -53,6 +55,8 @@ function harness(
 	opts: {
 		script?: boolean;
 		codemode?: boolean;
+		/** With codemode: tools that wait for tool_search. */
+		deferred?: string[];
 		seed?: Record<string, string>;
 		title?: string;
 		toolsReady?: () => Promise<void>;
@@ -64,6 +68,12 @@ function harness(
 	for (const [path, text] of Object.entries(opts.seed ?? {})) app.vault.seed(path, text);
 	let shellCalls = 0;
 	let shell: ShellSession | undefined;
+	let registered: AgentTool[] = [];
+	const registry = new ToolRegistry({
+		registered: () => registered,
+		sourceOf: () => 'vault',
+		deferred: (t) => !!opts.deferred?.includes(t.name),
+	});
 	const settings = mergeSettings({
 		providers: [
 			{
@@ -113,11 +123,16 @@ function harness(
 					after: (id, p) => controller.afterMutation(id, p),
 				},
 			});
-			if (opts.codemode)
-				return [
+			if (opts.codemode) {
+				registered = [
 					...vault,
-					createCodemodeTool({ host: (id) => controller.scriptHost(id), wasm: quickjs }),
+					createCodemodeTool({
+						host: (id) => controller.scriptHost(id),
+						spawn: nodeScriptWorker,
+					}),
 				];
+				return registry.visible();
+			}
 			if (!opts.script) return vault;
 			// One shell for the whole harness, as the plugin does, so /tmp lasts between calls.
 			shell ??= new ShellSession({
@@ -1092,11 +1107,12 @@ return 'copied';`;
 
 	it('a write asks first as a direct write does, and nothing is written before the answer', async () => {
 		const h = script(copy);
-		const asked: { name: string; path: unknown; written: boolean }[] = [];
+		const asked: { name: string; from?: string; path: unknown; written: boolean }[] = [];
 		h.controller.subscribe((e) => {
 			if (e.type !== 'approval' || !e.request) return;
 			asked.push({
 				name: e.request.name,
+				from: e.request.calledFrom,
 				path: e.request.args.path,
 				written: h.app.vault.text('notes/b.md') !== undefined,
 			});
@@ -1104,7 +1120,9 @@ return 'copied';`;
 		});
 		await h.controller.send('copy the first line');
 		// The script ran without a card; its read ran without one; its write asked.
-		expect(asked).toEqual([{ name: 'write', path: 'notes/b.md', written: false }]);
+		expect(asked).toEqual([
+			{ name: 'write', from: 'codemode', path: 'notes/b.md', written: false },
+		]);
 		expect(h.app.vault.text('notes/b.md')).toBe('alpha');
 		const log = await sessions(h);
 		// The model made one call; what the script called is kept with that call's result.
@@ -1185,8 +1203,64 @@ return [refused, ALL_TOOLS.map((t) => t.name).sort()];`,
 		await h.controller.send('copy the first line');
 		expect(h.app.vault.text('notes/b.md')).toBeUndefined();
 		expect(h.controller.state).toBe('idle');
-		expect(await result(h)).toMatchObject({ ok: false, content: 'Error: Operation aborted' });
+		// What the script had called stays with the result: the approval above names cm:2.
+		expect(await result(h)).toMatchObject({
+			ok: false,
+			content: 'Error: Operation aborted',
+			nestedCalls: [
+				{ id: 'cm:1', name: 'read', status: 'ok' },
+				{ id: 'cm:2', name: 'write', status: 'error' },
+			],
+		});
 		expect(h.requests).toHaveLength(1);
+	});
+
+	it("a Send now message leaves the card of a script under way, as it leaves a shell command's", async () => {
+		const h = script(copy);
+		h.controller.subscribe((e) => {
+			if (e.type !== 'approval' || !e.request) return;
+			const request = e.request;
+			queueMicrotask(() => {
+				void h.controller.send('wait');
+				h.controller.sendNow(h.controller.queue[0]!.id);
+				request.resolve('approve');
+			});
+		});
+		await h.controller.send('copy the first line');
+		expect(h.app.vault.text('notes/b.md')).toBe('alpha');
+		expect((await result(h)).content).toMatch(/^copied/);
+	});
+
+	it('a script calls a tool that tool_search turned on earlier in the same run', async () => {
+		const h = harness(
+			[
+				{ toolCalls: [{ name: 'tool_search', args: { query: 'write a note' }, id: 'ts' }] },
+				{
+					toolCalls: [
+						{
+							name: 'codemode',
+							args: {
+								code: `await tools.write({ path: 'notes/b.md', content: 'x' }); return 'written';`,
+							},
+							id: 'cm',
+						},
+					],
+				},
+				{ text: 'done' },
+			],
+			{ codemode: 'always_allow', tool_search: 'always_allow' },
+			{},
+			{ codemode: true, deferred: ['write'] },
+		);
+		const asked = h.autoApprove('approve');
+		await h.controller.send('write b');
+		// The model's list did not have write when the run began; the script's has it now.
+		const system = h.requests[0]!.messages[0] as { toolsAdded: { name: string }[] };
+		expect(system.toolsAdded.map((t) => t.name)).toEqual(expect.not.arrayContaining(['write']));
+		expect(system.toolsAdded.map((t) => t.name)).toContain('codemode');
+		expect(asked).toEqual(['write']);
+		expect(h.app.vault.text('notes/b.md')).toBe('x');
+		expect(await result(h)).toMatchObject({ ok: true, content: 'written' });
 	});
 
 	it('a script asks first itself when its row says so', async () => {

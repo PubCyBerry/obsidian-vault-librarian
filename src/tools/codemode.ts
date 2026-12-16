@@ -1,20 +1,23 @@
 import type { AgentTool, AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
 import type { NestedToolCallRecord } from '@earendil-works/pi-ai';
+import type {
+	CodemodeRemote,
+	CodemodeRemoteMessage,
+	CodemodeRemoteReply,
+	CodemodeRemoteRequest,
+} from '@earendil-works/pi-codemode/portable';
 import { Type } from 'typebox';
 import { cutAt, throwIfAborted, tool } from './registry';
 
 export const CODEMODE_NAME = 'codemode';
 
 /**
- * A script computes on the app's own thread, so the app stands still while it does. QuickJS polls
- * about this often in a second of computing on a desktop, and a script is stopped there. Reading
- * 200 notes and filtering their lines takes under a twentieth of it.
- * shortcut: the limit is all that keeps a computing script from freezing the app; run the VM in a
- * Web Worker (RemoteCodemodeSandbox) if scripts need to compute for longer.
+ * How long a script may compute in all, by the clock, not counting the time it waits for its tool
+ * calls (an approval among them). Past it the script's worker is ended, whatever it is doing.
  */
-const INTERRUPT_BUDGET = 20_000;
+const COMPUTE_LIMIT_MS = 10_000;
 const MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
-/** A loop that only calls tools never runs out of the budget above; this ends it. */
+/** A loop that only calls tools computes next to nothing; this ends it. */
 const MAX_CALLS = 1000;
 /** Arguments longer than this as JSON stay out of the session's record of a script's calls. */
 const RECORDED_ARGS_MAX = 2000;
@@ -25,7 +28,7 @@ const DESCRIPTION = `Run JavaScript that calls your other tools, for work that t
 - \`await tools.<name>(args)\` calls a tool with the arguments of a direct call, and \`tools["<name>"]\` does for a name that is not an identifier. It resolves to the text a direct call returns (\`JSON.parse\` it when it is JSON) and throws when the call fails. \`ALL_TOOLS\` lists the names.
 - \`text(value)\` and \`console.log\` add to the output; the returned value ends it.
 - Nothing else exists: no network, files, timers or modules.
-- Each call is allowed, asked about or blocked as a direct call is. A script makes at most ${MAX_CALLS} calls and may compute for about a second between them.`;
+- Each call is allowed, asked about or blocked as a direct call is, and the calls run one at a time. A script makes at most ${MAX_CALLS} calls and may compute for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time its calls take.`;
 
 export interface ScriptHost {
 	/** The tools a script may call: the other tools of the agent that runs it. */
@@ -39,22 +42,105 @@ export interface ScriptHost {
 	): Promise<AgentToolCallOutcome>;
 }
 
-let quickjs: Promise<WebAssembly.Module> | undefined;
-/** QuickJS from the bundle, compiled once and only when the first script runs (issue #100). */
-function bundledWasm(): Promise<WebAssembly.Module> {
-	quickjs ??= import('quickjs-wasi/quickjs.wasm').then((m) => WebAssembly.compile(m.default));
-	return quickjs;
+/** What the tool needs of the thread a script runs on: a Web Worker, or what stands in for one. */
+export interface ScriptWorker {
+	postMessage(message: ToScriptWorker): void;
+	onmessage: ((event: { data: FromScriptWorker }) => void) | null;
+	onerror: ((event: { message?: string }) => void) | null;
+	terminate(): void;
+}
+
+export type ToScriptWorker =
+	| { type: 'execute'; request: CodemodeRemoteRequest }
+	| { type: 'reply'; id: number; reply: CodemodeRemoteReply };
+
+export type FromScriptWorker =
+	/** QuickJS is compiled and the script starts. */
+	| { type: 'ready' }
+	/** What the script printed, and at most one tool call, which the reply answers. */
+	| { type: 'exchange'; id: number; messages: CodemodeRemoteMessage[] }
+	| { type: 'done' }
+	| { type: 'failed'; message: string };
+
+/**
+ * One script on one worker, as pi-codemode's remote: the worker runs the VM and this thread the
+ * tools. The clock runs while the script has no call out, and ends the worker at `limitMs`.
+ */
+function remoteOn(worker: ScriptWorker, limitMs: number, onOvertime: () => void) {
+	let waiting = 0;
+	let left = limitMs;
+	let since = 0;
+	let timer: number | undefined;
+	let ended = false;
+	let fail: (error: Error) => void = () => {};
+	const pause = () => {
+		if (timer === undefined) return;
+		window.clearTimeout(timer);
+		timer = undefined;
+		left -= Date.now() - since;
+	};
+	const run = () => {
+		if (ended || timer !== undefined || waiting > 0) return;
+		since = Date.now();
+		timer = window.setTimeout(() => {
+			timer = undefined;
+			onOvertime();
+			worker.terminate();
+			fail(new Error('The script computed for too long.'));
+		}, left);
+	};
+	const remote: CodemodeRemote = {
+		execute: (request, exchange) =>
+			new Promise<void>((resolve, reject) => {
+				fail = reject;
+				worker.onerror = (event) =>
+					reject(new Error(event.message || 'The worker failed.'));
+				worker.onmessage = ({ data }) => {
+					if (data.type === 'ready') run();
+					else if (data.type === 'done') resolve();
+					else if (data.type === 'failed') reject(new Error(data.message));
+					else {
+						const calls = data.messages.some((m) => m.type === 'call');
+						if (calls) {
+							waiting++;
+							pause();
+						}
+						void exchange(data.messages).then((reply) => {
+							worker.postMessage({ type: 'reply', id: data.id, reply });
+							if (calls) waiting--;
+							run();
+						});
+					}
+				};
+				worker.postMessage({ type: 'execute', request });
+			}),
+	};
+	return {
+		remote,
+		end: () => {
+			ended = true;
+			pause();
+			worker.terminate();
+		},
+	};
 }
 
 /**
- * Model-written code, run in a QuickJS VM compiled to WebAssembly: it has no way out but the
- * tools it is given, and each of those calls is judged as the model's own call would be
- * (LIB-FEAT-333). `host` is asked once per script, for the agent that made the call.
+ * Model-written code, run in a QuickJS VM compiled to WebAssembly, on a worker thread: it has no
+ * way out but the tools it is given, each of those calls is judged as the model's own call would
+ * be, and the app goes on while it computes (LIB-FEAT-333). `host` is asked once per script, for
+ * the agent that made the call.
  */
 export function createCodemodeTool(deps: {
 	host: (toolCallId: string) => ScriptHost;
-	/** The tests compile the file; a bundler's import of it is not theirs to make. */
-	wasm?: () => Promise<WebAssembly.Module>;
+	/** A new worker for one script; it throws where there is none to have. */
+	spawn: () => Promise<ScriptWorker>;
+	/**
+	 * The line a tool puts before what it returns when that comes from outside, as an MCP tool
+	 * does: taken off for the script, which parses the rest, and put before the script's result.
+	 */
+	untrusted?: (toolName: string) => string | null;
+	computeLimitMs?: number;
 }): AgentTool {
 	return tool({
 		name: CODEMODE_NAME,
@@ -69,10 +155,23 @@ export function createCodemodeTool(deps: {
 			throwIfAborted(signal);
 			const host = deps.host(callId);
 			const calls: NestedToolCallRecord[] = [];
-			const { InlineCodemodeSandbox } = await import('@earendil-works/pi-codemode/portable');
-			const sandbox = new InlineCodemodeSandbox({
-				wasm: (deps.wasm ?? bundledWasm)(),
-				interruptBudget: INTERRUPT_BUDGET,
+			const marks = new Set<string>();
+			// One call at a time, as Pi runs a batch with a sequential tool in it: a script's
+			// Promise.all must not run two changes side by side.
+			let turn: Promise<unknown> = Promise.resolve();
+			const { RemoteCodemodeSandbox } = await import('@earendil-works/pi-codemode/portable');
+			let overtime = false;
+			const thread = remoteOn(
+				await deps.spawn(),
+				deps.computeLimitMs ?? COMPUTE_LIMIT_MS,
+				() => {
+					overtime = true;
+				},
+			);
+			// Stop ends the thread at once; the VM hears nothing while it computes.
+			signal?.addEventListener('abort', thread.end, { once: true });
+			const sandbox = new RemoteCodemodeSandbox({
+				remote: () => thread.remote,
 				memoryLimitBytes: MEMORY_LIMIT_BYTES,
 				// A call may wait for the user's approval for as long as a direct call may.
 				timeoutMs: Infinity,
@@ -96,30 +195,49 @@ export function createCodemodeTool(deps: {
 							status: 'unfinished',
 						};
 						calls.push(record);
-						const started = Date.now();
-						const outcome = await host.call(record.id, t.name, args, context.signal);
-						record.durationMs = Date.now() - started;
-						const text = outcome.result.content
-							.map((c) => (c.type === 'text' ? c.text : ''))
-							.join('');
-						record.status = outcome.isError ? 'error' : 'ok';
-						if (!outcome.isError) return text;
-						record.error = cutAt(text, 200);
-						throw new Error(text || `${t.name} failed`);
+						const mark = deps.untrusted?.(t.name);
+						if (mark) marks.add(mark);
+						const result = turn.then(async () => {
+							const started = Date.now();
+							const outcome = await host.call(
+								record.id,
+								t.name,
+								args,
+								context.signal,
+							);
+							record.durationMs = Date.now() - started;
+							let text = outcome.result.content
+								.map((c) => (c.type === 'text' ? c.text : ''))
+								.join('');
+							record.status = outcome.isError ? 'error' : 'ok';
+							if (outcome.isError) {
+								record.error = cutAt(text, 200);
+								throw new Error(text || `${t.name} failed`);
+							}
+							if (mark && text.startsWith(mark)) text = text.slice(mark.length);
+							return text;
+						});
+						turn = result.catch(() => {});
+						return result;
 					},
 				})),
 			});
 			try {
 				const result = await sandbox.execute(params.code, { signal });
+				// Stopped: what the script had called stays with the result, for the session's record.
 				if (!result.ok && result.error.kind === 'aborted')
-					throw new Error('Operation aborted');
+					return {
+						content: [{ type: 'text', text: 'Operation aborted' }],
+						details: { nestedCalls: calls },
+						isError: true,
+					};
 				const out = result.output.flatMap((o) => (o.type === 'text' ? [o.text] : []));
-				if (!result.ok)
+				if (overtime)
 					out.push(
-						result.error.kind === 'timeout'
-							? 'Script stopped: it computed for too long without calling a tool. Do less in one script.'
-							: `Script failed: ${result.error.stack ?? result.error.message}`,
+						`Script stopped: it computed for more than ${(deps.computeLimitMs ?? COMPUTE_LIMIT_MS) / 1000} s in all, the time its calls took not counted. Do less in one script.`,
 					);
+				else if (!result.ok)
+					out.push(`Script failed: ${result.error.stack ?? result.error.message}`);
 				else if (result.value !== undefined)
 					out.push(
 						typeof result.value === 'string'
@@ -128,13 +246,20 @@ export function createCodemodeTool(deps: {
 					);
 				return {
 					content: [
-						{ type: 'text', text: out.join('\n') || 'The script gave no output.' },
+						{
+							type: 'text',
+							text:
+								[...marks].join('') +
+								(out.join('\n') || 'The script gave no output.'),
+						},
 					],
 					// Kept with the result in the session, for the chat to list (not sent to the model).
 					details: { nestedCalls: calls },
 					isError: !result.ok,
 				};
 			} finally {
+				signal?.removeEventListener('abort', thread.end);
+				thread.end();
 				await sandbox.close();
 			}
 		},

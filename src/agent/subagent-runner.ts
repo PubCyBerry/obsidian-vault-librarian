@@ -63,8 +63,11 @@ export class SubagentRunner {
 	private readonly slots: Slots;
 	/** Which sub-agent made a call, for the approvals its shell commands ask for. */
 	private readonly callOwner = new Map<string, SubagentState>();
-	/** The Pi agent each sub-agent runs as, for the calls a script makes inside it. */
-	private readonly piAgents = new WeakMap<SubagentState, Agent>();
+	/** The Pi agent each sub-agent runs as and the tools it has now, for the calls a script makes inside it. */
+	private readonly piAgents = new WeakMap<
+		SubagentState,
+		{ agent: Agent; tools: () => AgentTool[] }
+	>();
 	/** The agents at work, each by the promise of its end. */
 	private readonly working = new Set<Promise<void>>();
 	/** Agents that ended and whose word has not reached the main agent yet (LIB-FEAT-311). */
@@ -87,8 +90,8 @@ export class SubagentRunner {
 		return this.callOwner.get(toolCallId);
 	}
 
-	/** The Pi agent of the sub-agent that made a call; undefined for a call of the main agent. */
-	piAgentOf(toolCallId: string): Agent | undefined {
+	/** The Pi agent and tools of the sub-agent that made a call; undefined for a call of the main agent. */
+	piAgentOf(toolCallId: string): { agent: Agent; tools: () => AgentTool[] } | undefined {
 		const state = this.callOwner.get(toolCallId);
 		return state && this.piAgents.get(state);
 	}
@@ -405,7 +408,7 @@ export class SubagentRunner {
 				context: { messages: ctx.context.messages, tools: tools() },
 			}),
 		});
-		this.piAgents.set(state, agent);
+		this.piAgents.set(state, { agent, tools });
 		agent.subscribe(async (event) => {
 			if (event.type === 'turn_start') requestStart = Date.now();
 			else if (

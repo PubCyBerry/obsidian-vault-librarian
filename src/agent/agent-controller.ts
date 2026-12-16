@@ -1019,16 +1019,23 @@ export class AgentController {
 		name: string,
 		args: unknown,
 		signal?: AbortSignal,
+		origin?: CallOrigin,
 	) {
 		// Checked before every call: a Send now message goes ahead of anything not started yet.
-		if (this.queue.some((q) => q.now)) {
+		// A script's call is of something started, as a shell command's write is.
+		if (!origin && this.queue.some((q) => q.now)) {
 			this.setToolStatus(toolCallId, 'skipped');
 			return { block: true, reason: SKIPPED_RESULT };
 		}
 		if (!this.deps.tools().some((t) => t.name === name))
 			return { block: true, reason: `Tool ${name} not found` };
-		const gate = await this.authorize(toolCallId, name, args, signal, (status) =>
-			this.setToolStatus(toolCallId, status),
+		const gate = await this.authorize(
+			toolCallId,
+			name,
+			args,
+			signal,
+			(status) => this.setToolStatus(toolCallId, status),
+			origin,
 		);
 		if (!gate.ok) {
 			this.setToolStatus(toolCallId, gate.status);
@@ -1340,13 +1347,15 @@ export class AgentController {
 	 * gets the tool's result as it is, without what afterToolCall adds for the model.
 	 */
 	scriptHost(codemodeCallId: string): ScriptHost {
-		const agent = this.subagents.piAgentOf(codemodeCallId) ?? this.agent;
+		const sub = this.subagents.piAgentOf(codemodeCallId);
+		const agent = sub?.agent ?? this.agent;
 		if (!agent) throw new Error('No agent is running.');
 		const made: { name: string; args: unknown }[] = [];
 		this.scriptCalls.set(codemodeCallId, made);
-		// No script inside a script, and no agents started from one: an agent's row and its
-		// answer hang on a call the model made.
-		const tools = agent.state.tools.filter(
+		// The tools the agent has now, with what tool_search turned on since its run began (the
+		// Pi agent's own list is the one it started with). No script inside a script, and no
+		// agents started from one: an agent's row and its answer hang on a call the model made.
+		const tools = (sub ? sub.tools() : this.exposedTools()).filter(
 			(t) => t.name !== CODEMODE_NAME && t.name !== SPAWN_AGENT_NAME,
 		);
 		return {
@@ -1367,7 +1376,18 @@ export class AgentController {
 							.reverse()
 							.find((m) => m.role === 'assistant') as AssistantMessage,
 						context: { messages, tools },
-						beforeToolCall: agent.beforeToolCall,
+						// The main agent's card says where the call comes from, which also keeps it
+						// through a Send now message, as a shell command's card is kept.
+						beforeToolCall: sub
+							? agent.beforeToolCall
+							: (ctx, hookSignal) =>
+									this.beforeToolCall(
+										ctx.toolCall.id,
+										ctx.toolCall.name,
+										ctx.args,
+										hookSignal,
+										{ calledFrom: CODEMODE_NAME },
+									),
 						signal,
 					},
 				);

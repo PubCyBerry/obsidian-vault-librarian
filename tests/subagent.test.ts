@@ -41,7 +41,7 @@ import { mergeSettings, newModel, newProvider, type ToolPermission } from '../sr
 import { agentResultOf, storedRow } from '../src/ui/agent-rows';
 import { groupRuns } from '../src/ui/work-log';
 import { FakeApp } from './fake-app';
-import { quickjs } from './quickjs';
+import { nodeScriptWorker } from './script-worker';
 import { isTitleRequest, type ScriptedTurn, scriptedStream } from './scripted-stream';
 
 /** The run a request is for: a sub-agent's system prompt names its title, the main agent's none. */
@@ -201,7 +201,12 @@ function harness(
 			...vault(),
 			createSpawnAgentTool(defs.agents, (id, args) => controller.runSubagent(id, args)),
 			...(codemode
-				? [createCodemodeTool({ host: (id) => controller.scriptHost(id), wasm: quickjs })]
+				? [
+						createCodemodeTool({
+							host: (id) => controller.scriptHost(id),
+							spawn: nodeScriptWorker,
+						}),
+					]
 				: []),
 		],
 		skillCatalog: () => '',

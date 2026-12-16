@@ -91,7 +91,7 @@ function groupNote(groupId: string): string {
 	if (groupId === 'shell')
 		return 'bash runs commands inside the plugin, curl and obsidian among them. A new install asks first.';
 	if (groupId === 'codemode')
-		return 'codemode runs a script the model writes over its other tools, in a sandbox. Each call a script makes follows the row of the tool it calls. A new install runs scripts without asking.';
+		return 'codemode runs a script the model writes over its other tools, in a sandbox. Each call a script makes follows the row of the tool it calls. Scripts run without asking until this row says otherwise.';
 	if (groupId === 'webdav')
 		return 'They reach the WebDAV storage. A new install lists and reads without asking and asks before any change.';
 	return 'Tools of this server, their results marked untrusted. A new install runs the ones that only read without asking.';
