@@ -24,6 +24,12 @@ export const TOOL_GROUPS: readonly ToolGroup[] = [
  */
 export const SHELL_GROUP: ToolGroup = { id: 'shell', label: 'Commands', tools: ['bash'] };
 
+/**
+ * Scripts the model writes over its other tools (LIB-FEAT-333). The row decides whether scripts
+ * run at all; what a script calls is judged by the row of each tool it calls.
+ */
+export const CODEMODE_GROUP: ToolGroup = { id: 'codemode', label: 'Scripts', tools: ['codemode'] };
+
 /** Tools that only read, the vault's and the storage's: all a read-only agent gets of them. */
 export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
 	...TOOL_GROUPS[0]!.tools,

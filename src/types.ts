@@ -254,6 +254,8 @@ export const DEFAULT_TOOL_PERMISSIONS: ToolPermissionSettings = {
 		write: 'approval_required',
 		edit: 'approval_required',
 		bash: 'approval_required',
+		// A script can do nothing but call tools, and each of those calls is judged on its own.
+		codemode: 'always_allow',
 	},
 };
 
@@ -266,6 +268,7 @@ export const DEFAULT_LISTED_TOOLS: ReadonlySet<string> = new Set([
 	'write',
 	'edit',
 	'bash',
+	'codemode',
 	'skill_search',
 	// Listed, or the model would not think of splitting work it was not told to split.
 	'spawn_agent',

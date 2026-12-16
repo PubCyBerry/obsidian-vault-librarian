@@ -14,6 +14,19 @@ describe('bundle and manifest (LIB-TEST-076)', () => {
 		expect(manifest.id).toBe('vault-librarian');
 	});
 
+	it('the QuickJS in the bundle is the one pi-codemode was built for', () => {
+		const deps = (file: string) =>
+			(
+				JSON.parse(fs.readFileSync(path.join(root, file), 'utf8')) as {
+					dependencies: Record<string, string>;
+				}
+			).dependencies['quickjs-wasi'];
+		// codemode.ts imports the file itself, so the two must not drift apart on an update.
+		expect(deps('package.json')).toBe(
+			deps('node_modules/@earendil-works/pi-codemode/package.json'),
+		);
+	});
+
 	it('main.js carries no Node or Electron module references', () => {
 		const file = path.join(root, 'main.js');
 		if (!fs.existsSync(file)) throw new Error('Run npm run build before the tests.');
@@ -35,5 +48,8 @@ describe('bundle and manifest (LIB-TEST-076)', () => {
 		const bundle = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 		expect(bundle).toMatch(/\bMcpManager=class\b/);
 		expect(bundle).toMatch(/\bLibrarianPlugin=class\b/);
+		// The codemode worker's script travels in main.js as a string, written the same way: a name
+		// of src/tools/codemode-worker.ts is still there.
+		expect(bundle).toMatch(/\breplies=new Map\b/);
 	});
 });

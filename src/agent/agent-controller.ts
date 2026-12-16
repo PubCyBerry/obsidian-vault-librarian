@@ -2,6 +2,7 @@ import {
 	Agent,
 	type AgentMessage,
 	type AgentTool,
+	runToolCall,
 	type StreamFn,
 } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai';
@@ -27,6 +28,7 @@ import type {
 	SessionMetadata,
 } from '../session/session-types';
 import type { SecretStore } from '../storage/secret-store';
+import { CODEMODE_NAME, type ScriptHost } from '../tools/codemode';
 import { loadImage, type ScratchReader } from '../tools/media';
 import { withFileMutationQueue } from '../tools/mutation-queue';
 import { isBinaryPath, isWritableHiddenPath } from '../tools/path-policy';
@@ -38,7 +40,7 @@ import { ApprovalQueue, type ApprovalRequest, type CallOrigin } from './approval
 import { type NestedAgentsMd, neutralizeTags } from './nested-agents-md';
 import { type PromptManager, systemPromptOf } from './prompt';
 import { generateTitle } from './session-title';
-import type { Slots, SpawnArgs, SubagentState } from './subagent';
+import { type Slots, SPAWN_AGENT_NAME, type SpawnArgs, type SubagentState } from './subagent';
 import { SubagentRunner } from './subagent-runner';
 import {
 	assistantEvent,
@@ -47,6 +49,7 @@ import {
 	messageOf,
 	RETRY_DELAY_MS,
 	resultImages,
+	resultNestedCalls,
 	rewriteProviderError,
 	TurnRecovery,
 	textOf,
@@ -252,6 +255,12 @@ export class AgentController {
 	private readonly toolStatus = new Map<string, ToolCardStatus>();
 	readonly truncatedResults = new Set<string>();
 	private readonly pendingSnapshots = new Map<string, { path: string; content: string | null }>();
+	/**
+	 * What each script has called, for the folder rules its result brings. afterToolCall drops
+	 * the entry, and every call that ran reaches it; a turn's end does not, since a sub-agent's
+	 * script may outlast the main agent's turn.
+	 */
+	private readonly scriptCalls = new Map<string, { name: string; args: unknown }[]>();
 	/** The main agent's limits for the turn now running; each sub-agent keeps its own. */
 	private loop = freshLimits();
 	/** Whether and how a failed request is asked again (turn.ts). */
@@ -1013,16 +1022,23 @@ export class AgentController {
 		name: string,
 		args: unknown,
 		signal?: AbortSignal,
+		origin?: CallOrigin,
 	) {
 		// Checked before every call: a Send now message goes ahead of anything not started yet.
-		if (this.queue.some((q) => q.now)) {
+		// A script's call is of something started, as a shell command's write is.
+		if (!origin && this.queue.some((q) => q.now)) {
 			this.setToolStatus(toolCallId, 'skipped');
 			return { block: true, reason: SKIPPED_RESULT };
 		}
 		if (!this.deps.tools().some((t) => t.name === name))
 			return { block: true, reason: `Tool ${name} not found` };
-		const gate = await this.authorize(toolCallId, name, args, signal, (status) =>
-			this.setToolStatus(toolCallId, status),
+		const gate = await this.authorize(
+			toolCallId,
+			name,
+			args,
+			signal,
+			(status) => this.setToolStatus(toolCallId, status),
+			origin,
 		);
 		if (!gate.ok) {
 			this.setToolStatus(toolCallId, gate.status);
@@ -1165,6 +1181,12 @@ export class AgentController {
 		// Appended after the cut, so a long result never pushes the folder's rules out.
 		if (this.deps.settings().useVaultAgentsMd && nested)
 			text += await nested.blockFor(name, args, signal);
+		// A script's calls get no such block, which would break the JSON the script parses: the
+		// rules of the folders they touched come with the script's own result.
+		for (const call of this.scriptCalls.get(toolCallId) ?? [])
+			if (this.deps.settings().useVaultAgentsMd && nested)
+				text += await nested.blockFor(call.name, call.args, signal);
+		this.scriptCalls.delete(toolCallId);
 
 		this.pendingSnapshots.delete(toolCallId);
 		// A picture the tool read goes to the model with the text (LIB-FEAT-303).
@@ -1321,6 +1343,61 @@ export class AgentController {
 		return this.subagents.start(callId, args, this.halt?.signal);
 	}
 
+	/**
+	 * What the script of one codemode call may reach (LIB-FEAT-333): the other tools of the agent
+	 * that made the call, each call going through that agent's own beforeToolCall, so it is
+	 * blocked, asked about or refused exactly as a call from that agent's model is. The script
+	 * gets the tool's result as it is, without what afterToolCall adds for the model.
+	 */
+	scriptHost(codemodeCallId: string): ScriptHost {
+		const sub = this.subagents.piAgentOf(codemodeCallId);
+		const agent = sub?.agent ?? this.agent;
+		if (!agent) throw new Error('No agent is running.');
+		const made: { name: string; args: unknown }[] = [];
+		this.scriptCalls.set(codemodeCallId, made);
+		// The tools the agent has now, with what tool_search turned on since its run began (the
+		// Pi agent's own list is the one it started with). No script inside a script, and no
+		// agents started from one: an agent's row and its answer hang on a call the model made.
+		const tools = (sub ? sub.tools() : this.exposedTools()).filter(
+			(t) => t.name !== CODEMODE_NAME && t.name !== SPAWN_AGENT_NAME,
+		);
+		return {
+			tools,
+			call: (id, name, args, signal) => {
+				made.push({ name, args });
+				const messages = agent.state.messages;
+				return runToolCall(
+					{
+						type: 'toolCall',
+						id,
+						name,
+						arguments: (args ?? {}) as Record<string, never>,
+					},
+					{
+						tools,
+						assistantMessage: [...messages]
+							.reverse()
+							.find((m) => m.role === 'assistant') as AssistantMessage,
+						context: { messages, tools },
+						// The main agent's card says where the call comes from, which also keeps it
+						// through a Send now message, as a shell command's card is kept.
+						beforeToolCall: sub
+							? agent.beforeToolCall
+							: (ctx, hookSignal) =>
+									this.beforeToolCall(
+										ctx.toolCall.id,
+										ctx.toolCall.name,
+										ctx.args,
+										hookSignal,
+										{ calledFrom: CODEMODE_NAME },
+									),
+						signal,
+					},
+				);
+			},
+		};
+	}
+
 	/** The main agent's conversation so far, for a sub-agent that forks it. */
 	mainMessages(): AgentMessage[] {
 		return this.agent?.state.messages ?? [];
@@ -1431,6 +1508,7 @@ export class AgentController {
 						truncated: this.truncatedResults.delete(m.toolCallId),
 						...(typeof agentSession === 'string' ? { agentSession } : {}),
 						...resultImages(m),
+						...resultNestedCalls(m),
 					});
 					const current = this.toolStatus.get(m.toolCallId);
 					if (
