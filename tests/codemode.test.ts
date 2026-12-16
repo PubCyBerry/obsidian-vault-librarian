@@ -1,3 +1,5 @@
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { AgentTool, AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
 import { build } from 'esbuild';
 import { describe, expect, it } from 'vitest';
@@ -188,7 +190,7 @@ describe.skipIf(!browserPath && !process.env.CI)('codemode from the bundle', () 
 			tool.execute('c', { code }).then(
 				(r) => r.content[0].text,
 				(e) => 'failed: ' + e,
-			).then((text) => { document.body.dataset.out = [typeof process, typeof window, text].join(' '); });`;
+			).then((text) => { new Image().src = REPORT + encodeURIComponent([typeof process, typeof window, text].join(' ')); });`;
 		const built = await build({
 			stdin: { contents: entry, resolveDir: process.cwd(), loader: 'ts' },
 			bundle: true,
@@ -203,10 +205,30 @@ describe.skipIf(!browserPath && !process.env.CI)('codemode from the bundle', () 
 			logLevel: 'silent',
 		});
 		const js = built.outputFiles[0]!.text.replace(/<\/script/g, '<\\/script');
-		const dom = await dumpDom(`<!doctype html><body><script>${js}</script></body>`);
+		// The browser dumps the page once it has loaded, and compiling QuickJS takes longer than
+		// that: a picture this server leaves unanswered keeps the page loading until the script
+		// has said what it came to.
+		let held: ServerResponse | undefined;
+		let said: string | undefined;
+		const server = createServer((request, response) => {
+			const url = new URL(request.url ?? '/', 'http://localhost');
+			if (url.pathname === '/done') said = url.searchParams.get('out') ?? '';
+			else held = response;
+			if (said === undefined) return;
+			response.end();
+			held?.end();
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		try {
+			await dumpDom(
+				`<!doctype html><body><img src="${origin}/hold"><script>var REPORT="${origin}/done?out=";${js}</script></body>`,
+			);
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
 		// The page has a window and the script inside it has not.
-		expect(/data-out="([^"]*)"/.exec(dom)?.[1]).toBe(
-			'undefined object [&quot;undefined&quot;,&quot;undefined&quot;,2]',
-		);
+		expect(said).toBe('undefined object ["undefined","undefined",2]');
 	}, 90_000);
 });
