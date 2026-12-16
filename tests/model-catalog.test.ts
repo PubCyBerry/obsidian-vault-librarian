@@ -223,10 +223,10 @@ describe('models Ollama serves and open-weight models (LIB-TEST-295)', () => {
 			name: 'Qwen3.8 27B',
 			reasoning: true,
 			input: ['text', 'image'],
-			contextWindow: 262144,
-			maxTokens: 32768,
+			contextWindow: 1000000,
+			maxTokens: 131072,
 			thinkingLevelMap: {
-				off: null,
+				off: 'none',
 				low: 'low',
 				medium: 'medium',
 				high: null,
@@ -246,7 +246,7 @@ describe('models Ollama serves and open-weight models (LIB-TEST-295)', () => {
 			name: 'Qwen3.8 27B',
 			reasoning: true,
 			contextWindow: 131072,
-			maxTokens: 32768,
+			maxTokens: 65536,
 		});
 		// A provider's own server keeps to its own list.
 		expect(modelFromServer('https://api.openai.com/v1', { id: 'qwen3.8-27B' }).reasoning).toBe(
@@ -268,11 +268,12 @@ describe('models Ollama serves and open-weight models (LIB-TEST-295)', () => {
 			const provider = { ...newProvider('openwebui'), baseUrl: 'https://llm.example/api' };
 			const cloud = (id: string) => ({ id, show: OLLAMA_CLOUD_SHOW });
 			const kimi = await describeServerModel(provider, 'secret', cloud('kimi-k3'));
-			// The window and levels are Ollama's; the output limit is the open-weight list's.
+			// The window and levels are Ollama's; the open-weight list's output limit is the whole
+			// window, so half of it stays for the input.
 			expect(kimi).toMatchObject({
 				name: 'Kimi K3',
 				contextWindow: 1048576,
-				maxTokens: 131072,
+				maxTokens: 524288,
 				reasoning: true,
 				toolCalling: true,
 				input: ['text', 'image'],
@@ -307,7 +308,7 @@ describe("the model editor's Detect (LIB-TEST-295)", () => {
 			api: RESPONSES_API,
 			samplingParams: { top_k: 20 },
 			compat: { requiresThinkingAsText: true },
-			thinkingLevelMap: { off: 'none' as const },
+			thinkingLevelMap: { high: 'high' as const },
 		};
 		const found = modelFromServer('https://llm.example/api', { id: 'qwen3.8-27B' });
 		applyDetected(draft, found);
@@ -318,9 +319,9 @@ describe("the model editor's Detect (LIB-TEST-295)", () => {
 			compat: { requiresThinkingAsText: true },
 			reasoning: true,
 			input: ['text', 'image'],
-			contextWindow: 262144,
-			maxTokens: 32768,
-			thinkingLevelMap: { off: null, low: 'low', xhigh: 'xhigh' },
+			contextWindow: 1000000,
+			maxTokens: 131072,
+			thinkingLevelMap: { off: 'none', low: 'low', high: null, xhigh: 'xhigh' },
 		});
 		// A name left as the ID takes the list's; a model found without levels drops the old ones.
 		const plain = { ...newModel('x'), thinkingLevelMap: { off: 'none' as const } };

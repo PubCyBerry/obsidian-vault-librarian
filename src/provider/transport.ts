@@ -507,10 +507,6 @@ function describeError(error: unknown): string {
 	return `${error.name}: ${error.message}${causeText}`;
 }
 
-function looksLikeHttpError(message: string | undefined): boolean {
-	return /^\s*\d{3}\b/.test(message ?? '') || /\b(4\d\d|5\d\d)\b.*status/i.test(message ?? '');
-}
-
 /** Builds the `streamFn` given to the Pi agent for one provider. */
 export class TransportRouter {
 	/** Providers whose `auto` transport fell back to requestUrl for the rest of this app run. */
@@ -582,6 +578,7 @@ export class TransportRouter {
 	): AssistantMessageEventStream {
 		const out = createAssistantMessageEventStream();
 		const diag = createDiagnosticFetch();
+		// Pi reports error responses too, so an error without any response is a network failure.
 		let gotResponse = false;
 		const inner = send({
 			...options,
@@ -596,10 +593,9 @@ export class TransportRouter {
 				if (ev.type === 'done') diag.sign(ev.message);
 				if (ev.type === 'error' && ev.reason === 'error') {
 					const raw = ev.error.errorMessage ?? '';
-					ev.error.errorMessage =
-						!gotResponse && !looksLikeHttpError(raw)
-							? `${FETCH_FAILED_NOTICE} (${raw}; ${diag.describe()})`
-							: `${raw} (${diag.describe()})`;
+					ev.error.errorMessage = gotResponse
+						? `${raw} (${diag.describe()})`
+						: `${FETCH_FAILED_NOTICE} (${raw}; ${diag.describe()})`;
 				}
 				out.push(ev);
 			}
@@ -634,7 +630,6 @@ export class TransportRouter {
 					ev.reason === 'error' &&
 					!gotResponse &&
 					!fetchOptions.signal?.aborted &&
-					!looksLikeHttpError(ev.error.errorMessage) &&
 					// A phone blocks requests while the app is away; that is not CORS, and requestUrl
 					// would fail the same way. The controller asks again when the app returns.
 					!wasHiddenSince(startedAt);
