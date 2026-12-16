@@ -17,6 +17,8 @@ self.onmessage = (event: MessageEvent<ToScriptWorker>) => {
 	if (message.type === 'reply') {
 		replies.get(message.id)?.(message.reply);
 		replies.delete(message.id);
+		// The script runs on from the reply within this task; the next task finds it waiting again.
+		self.setTimeout(() => send({ type: 'idle' }), 0);
 		return;
 	}
 	void WebAssembly.compile(quickjs)

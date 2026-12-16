@@ -48,5 +48,8 @@ describe('bundle and manifest (LIB-TEST-076)', () => {
 		const bundle = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
 		expect(bundle).toMatch(/\bMcpManager=class\b/);
 		expect(bundle).toMatch(/\bLibrarianPlugin=class\b/);
+		// The codemode worker's script travels in main.js as a string, written the same way: a name
+		// of src/tools/codemode-worker.ts is still there.
+		expect(bundle).toMatch(/\breplies=new Map\b/);
 	});
 });

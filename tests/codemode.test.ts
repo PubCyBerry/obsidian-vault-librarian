@@ -2,9 +2,9 @@ import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AgentTool, AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
 import { build } from 'esbuild';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { codemodeWorker } from '../scripts/codemode-worker-plugin.mjs';
-import { createCodemodeTool } from '../src/tools/codemode';
+import { createCodemodeTool, type ScriptWorker } from '../src/tools/codemode';
 import { spawnScriptWorker } from '../src/tools/codemode-spawn';
 import { browserPath, dumpDom } from './layout/browser';
 import { nodeScriptWorker } from './script-worker';
@@ -191,6 +191,62 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 		});
 		const out = await run(`await tools.read({}); await tools.read({}); return 'done';`);
 		expect(out).toMatchObject({ text: 'done', isError: false });
+	});
+
+	it('computing beside a call that is out is counted too', async () => {
+		// The second call waits its turn on this thread and is never answered, as a call that
+		// waits for an approval is not, while the script goes on from the first.
+		const { run, made } = script(
+			(c) =>
+				c.name === 'read'
+					? { text: 'x' }
+					: new Promise((_resolve, reject) => {
+							c.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+						}),
+			['read', 'write'],
+			{ limit: 500 },
+		);
+		const { out, took } = await timed(() =>
+			run(`const fast = tools.read({}); tools.write({}); await fast; for (;;) {}`),
+		);
+		expect(out.isError).toBe(true);
+		expect(out.text).toMatch(/^Script stopped: it computed for more than 0.5 s in all/);
+		expect(took).toBeLessThan(4000);
+		expect(made.map((c) => c.name)).toEqual(['read', 'write']);
+		expect(out.nested).toMatchObject([
+			{ name: 'read', status: 'ok' },
+			{ name: 'write', status: 'unfinished' },
+		]);
+	}, 30_000);
+
+	it('a worker that does not start is ended at the start limit', async () => {
+		const terminate = vi.fn();
+		const silent: ScriptWorker = {
+			postMessage() {},
+			onmessage: null,
+			onerror: null,
+			terminate,
+		};
+		const made: string[] = [];
+		const tool = createCodemodeTool({
+			spawn: async () => silent,
+			startLimitMs: 200,
+			host: () => ({
+				tools: [{ name: 'write', description: '' } as AgentTool],
+				call: (_id, name) => {
+					made.push(name);
+					return Promise.reject(new Error('never'));
+				},
+			}),
+		});
+		const { out, took } = await timed(() => tool.execute('c1', { code: 'return 1;' }));
+		expect(out.isError).toBe(true);
+		expect((out.content[0] as { text: string }).text).toBe(
+			'Script not run: its sandbox did not start within 0.2 s.',
+		);
+		expect(took).toBeLessThan(2000);
+		expect(terminate).toHaveBeenCalled();
+		expect(made).toEqual([]);
 	});
 
 	it('a script that takes too much memory fails', async () => {

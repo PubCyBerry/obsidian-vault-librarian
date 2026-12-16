@@ -12,7 +12,13 @@ export async function spawnScriptWorker(): Promise<ScriptWorker> {
 	// Read with the first script, not with the plugin (issue #100).
 	const { default: source } = await import('codemode-worker-source');
 	const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
-	const worker = new Worker(url);
+	let worker: Worker;
+	try {
+		worker = new Worker(url);
+	} catch (error) {
+		URL.revokeObjectURL(url);
+		throw error;
+	}
 	return {
 		postMessage: (message) => worker.postMessage(message),
 		set onmessage(handler: ScriptWorker['onmessage']) {

@@ -1216,7 +1216,9 @@ return [refused, ALL_TOOLS.map((t) => t.name).sort()];`,
 	});
 
 	it("a Send now message leaves the card of a script under way, as it leaves a shell command's", async () => {
-		const h = script(copy);
+		// The read comes after the message: a direct call would be skipped there.
+		const h = script(`${copy.replace("return 'copied';", '')}
+return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0].text;`);
 		h.controller.subscribe((e) => {
 			if (e.type !== 'approval' || !e.request) return;
 			const request = e.request;
@@ -1228,7 +1230,7 @@ return [refused, ALL_TOOLS.map((t) => t.name).sort()];`,
 		});
 		await h.controller.send('copy the first line');
 		expect(h.app.vault.text('notes/b.md')).toBe('alpha');
-		expect((await result(h)).content).toMatch(/^copied/);
+		expect((await result(h)).content).toMatch(/^copied alpha/);
 	});
 
 	it('a script calls a tool that tool_search turned on earlier in the same run', async () => {

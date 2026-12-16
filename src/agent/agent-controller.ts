@@ -255,7 +255,11 @@ export class AgentController {
 	private readonly toolStatus = new Map<string, ToolCardStatus>();
 	readonly truncatedResults = new Set<string>();
 	private readonly pendingSnapshots = new Map<string, { path: string; content: string | null }>();
-	/** What each script has called, for the folder rules its result brings (afterToolCall). */
+	/**
+	 * What each script has called, for the folder rules its result brings. afterToolCall drops
+	 * the entry, and every call that ran reaches it; a turn's end does not, since a sub-agent's
+	 * script may outlast the main agent's turn.
+	 */
 	private readonly scriptCalls = new Map<string, { name: string; args: unknown }[]>();
 	/** The main agent's limits for the turn now running; each sub-agent keeps its own. */
 	private loop = freshLimits();
@@ -914,7 +918,6 @@ export class AgentController {
 			this.releaseWakeLock();
 			markActiveTurn(this.deps.app, sessionId, false);
 			this.pendingSnapshots.clear();
-			this.scriptCalls.clear();
 			await this.reloadEvents();
 			await this.refreshReadiness();
 			this.emit({ type: 'stream', message: null });
