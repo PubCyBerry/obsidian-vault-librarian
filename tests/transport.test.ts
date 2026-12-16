@@ -13,6 +13,7 @@ import {
 import {
 	buildRequestBody,
 	createDiagnosticFetch,
+	FETCH_FAILED_NOTICE,
 	TransportRouter,
 	testConnection,
 	UNSIGNED_CALL,
@@ -680,6 +681,7 @@ describe('auto transport while the app is away (LIB-TEST-148)', () => {
 		fetch: () => Promise<Response> = async () => {
 			throw new TypeError('Failed to fetch');
 		},
+		transport: 'auto' | 'fetch' = 'auto',
 	) {
 		g.document = { visibilityState: visibility };
 		Platform.isMobile = true;
@@ -690,7 +692,7 @@ describe('auto transport while the app is away (LIB-TEST-148)', () => {
 			urlCalls++;
 			throw new Error('UnknownHostException');
 		};
-		const provider = { ...newProvider('p'), baseUrl: 'https://x', transport: 'auto' as const };
+		const provider = { ...newProvider('p'), baseUrl: 'https://x', transport };
 		const model = { ...newModel('m'), contextWindow: 8000, maxTokens: 500 };
 		provider.models = [model];
 		const router = new TransportRouter();
@@ -734,5 +736,18 @@ describe('auto transport while the app is away (LIB-TEST-148)', () => {
 		expect(refused.result.errorMessage).toContain('HTTP 401 received');
 		expect(refused.urlCalls).toBe(0);
 		expect(refused.fellBack).toBe(false);
+	});
+
+	it('a fixed fetch transport suggests requestUrl only when no response came', async () => {
+		const refused = await failOnce(
+			'visible',
+			async () => new Response('{"error":{"message":"bad key"}}', { status: 401 }),
+			'fetch',
+		);
+		expect(refused.result.errorMessage).toContain('HTTP 401 received');
+		expect(refused.result.errorMessage).not.toContain(FETCH_FAILED_NOTICE);
+		const unreachable = await failOnce('visible', undefined, 'fetch');
+		expect(unreachable.result.errorMessage).toContain(FETCH_FAILED_NOTICE);
+		expect(unreachable.urlCalls).toBe(0);
 	});
 });
