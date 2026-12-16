@@ -28,4 +28,12 @@ describe('bundle and manifest (LIB-TEST-076)', () => {
 		// that name as a module specifier, which is how it would actually be loaded.
 		expect(bundle).not.toMatch(/["'`]child_process["'`]/);
 	});
+
+	it('main.js keeps the names as written (issue #100)', () => {
+		// An antivirus scans a bundle with shortened names five times as long, on every start of a
+		// vault that lives on a synced drive.
+		const bundle = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+		expect(bundle).toMatch(/\bMcpManager=class\b/);
+		expect(bundle).toMatch(/\bLibrarianPlugin=class\b/);
+	});
 });

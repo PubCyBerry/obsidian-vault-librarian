@@ -150,6 +150,8 @@ export interface ControllerDeps {
 	secrets: SecretStore;
 	/** Vault tools plus whatever MCP servers currently offer; read fresh on every turn. */
 	tools: () => AgentTool[];
+	/** Resolves once `tools` holds what the MCP servers offer; a turn waits for it, or for Stop. */
+	toolsReady?: () => Promise<void>;
 	/** The `# Skills` section: listed skills and how to find the deferred ones; empty when none is usable. */
 	skillCatalog: () => string;
 	/** AGENTS.md files below the vault root and on the storage, delivered as tools reach them. */
@@ -799,6 +801,15 @@ export class AgentController {
 		excludeLastUser?: boolean;
 		start: (agent: Agent) => Promise<void>;
 	}): Promise<void> {
+		// Stop and a session switch end the wait, as they end the run.
+		const halt = this.halt?.signal;
+		await Promise.race([
+			this.deps.toolsReady?.(),
+			new Promise<void>((resolve) => {
+				if (halt?.aborted) resolve();
+				halt?.addEventListener('abort', () => resolve(), { once: true });
+			}),
+		]);
 		// Stop pressed while a queued message was being logged: that message stays unanswered.
 		if (this.stopRequested) return;
 		const sessionId = this.session!.id;

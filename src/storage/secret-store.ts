@@ -1,5 +1,5 @@
 import type { App } from 'obsidian';
-import { decrypt, encrypt } from './crypto';
+import { decrypt, encrypt, forgetKeys } from './crypto';
 
 export const SECRET_ID_PATTERN = /^[a-z0-9-]{1,64}$/;
 
@@ -191,6 +191,8 @@ export class SecretStore {
 	private settle(bundle: Map<string, string> | null, state: SyncState): SyncState {
 		this.bundle = bundle;
 		this.state = state;
+		// The derived keys go each time this device turns out locked or without a passphrase.
+		if (state !== 'on') forgetKeys();
 		for (const listener of this.listeners) listener();
 		return state;
 	}

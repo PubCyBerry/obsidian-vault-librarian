@@ -96,7 +96,10 @@ const context = await esbuild.context({
 	sourcemap: prod ? false : 'inline',
 	treeShaking: true,
 	outfile: 'main.js',
-	minify: prod,
+	// Names stay as written: an antivirus takes five times as long to scan a bundle whose names
+	// are shortened, and a vault on a synced drive is scanned on every start (issue #100).
+	minifyWhitespace: prod,
+	minifySyntax: prod,
 });
 
 if (prod) {

@@ -1,3 +1,5 @@
+// First, so its clock starts before the other modules run.
+import './startup-log';
 import { debounce, Notice, Plugin, type WorkspaceLeaf } from 'obsidian';
 import {
 	AgentController,
@@ -12,6 +14,7 @@ import { expandReferences } from './agent/references';
 import { SessionHub } from './agent/session-hub';
 import { createSpawnAgentTool, Slots, SPAWN_AGENT_NAME } from './agent/subagent';
 import { ContextManager } from './context/context-manager';
+import { connectOnce } from './mcp/connect-once';
 import { desktopHttp, openInBrowser } from './mcp/loopback';
 import { apiKeySecretId, McpManager } from './mcp/mcp-manager';
 import { clientSecretId, OAUTH_PROTOCOL_ACTION, serverIdFromState } from './mcp/oauth-provider';
@@ -35,6 +38,7 @@ import {
 	skillKey,
 	skillsSection,
 } from './skills/skill-manager';
+import { StartupLog } from './startup-log';
 import { SecretStore } from './storage/secret-store';
 import { isAgentsPath, isSkillsPath } from './tools/path-policy';
 import { createVaultTools, resultBudget, type ToolDeps } from './tools/registry';
@@ -48,6 +52,8 @@ import { createWebDavTools, WEBDAV_GROUP } from './webdav/webdav-tools';
 /** Device-local: this device's id, and the hand-overs it already took (LIB-FEAT-234). */
 const DEVICE_ID_KEY = 'librarian-device-id';
 const TAKEN_HANDOFFS_KEY = 'librarian-taken-handoffs';
+/** How long after the MCP servers began to connect a turn still waits for their tools. */
+const MCP_WAIT_MS = 10_000;
 
 export default class LibrarianPlugin extends Plugin {
 	settings!: LibrarianSettings;
@@ -71,6 +77,20 @@ export default class LibrarianPlugin extends Plugin {
 	private lastView: LibrarianView | null = null;
 	/** The Notice that sessions run with no chat open went out, until a chat opens again. */
 	private toldRunningAlone = false;
+	/** How long each part of the start took (issue #100). */
+	readonly startup = new StartupLog();
+	private secretsOpened: Promise<void> | null = null;
+	/**
+	 * The MCP servers' connection, with the keys and sign-ins the sealed settings bring to this
+	 * device. A chat or the settings opening starts it, not the app's start (issue #100).
+	 */
+	private readonly mcpFirstUse = connectOnce(
+		() =>
+			this.openSecrets()
+				.then(() => this.startup.time('mcpConnect', () => this.mcp.connectAll()))
+				.finally(() => this.startup.report()),
+		MCP_WAIT_MS,
+	);
 
 	/** The runtime of the chat used last; the commands and the e2e scripts talk to it. */
 	get controller(): AgentController {
@@ -83,7 +103,9 @@ export default class LibrarianPlugin extends Plugin {
 	}
 
 	async onload() {
+		this.startup.mark('evaluate');
 		this.settings = mergeSettings(await this.loadData());
+		this.startup.mark('loadData');
 		// The fixed secrets also travel sealed in the settings, for every device with the same
 		// sync passphrase (LIB-FEAT-233).
 		this.secrets = new SecretStore(this.app, {
@@ -339,6 +361,7 @@ export default class LibrarianPlugin extends Plugin {
 					return skillsSection(listed, deferred);
 				},
 				agentDefinition: (name) => this.agentDefs.get(name),
+				toolsReady: () => this.mcpFirstUse.ready(),
 				hiddenFilesChanged: rescanHidden,
 				registeredTools: () => registry.entries().map((e) => e.tool),
 				readsOnly: (name) =>
@@ -381,14 +404,17 @@ export default class LibrarianPlugin extends Plugin {
 			if (params.code) void this.mcp.finishAuth(id, params.code);
 		});
 		this.app.workspace.onLayoutReady(() => {
-			// Servers connect with the keys and sign-ins the sealed settings bring to this device.
-			void this.secrets
-				.unlock()
-				.then(() => this.mcp.claimHandoffs())
-				.then(() => this.mcp.connectAll());
-			void this.skills.scan();
-			void this.agentDefs.scan();
-			void this.finishInterruptedTurns();
+			this.startup.mark('layout');
+			// The servers connect when a chat or the settings first open (connectMcp).
+			void Promise.allSettled([
+				this.openSecrets(),
+				this.startup.time('skills', () => this.skills.scan()),
+				this.startup.time('agents', () => this.agentDefs.scan()),
+				this.startup.time('interruptedTurns', () => this.finishInterruptedTurns()),
+			]).then((results) => {
+				for (const r of results) if (r.status === 'rejected') console.error(r.reason);
+				this.startup.report();
+			});
 		});
 
 		this.registerView(VIEW_TYPE_LIBRARIAN, (leaf) => new LibrarianView(leaf, this));
@@ -506,6 +532,23 @@ export default class LibrarianPlugin extends Plugin {
 				view?.includeActiveNoteInPrompt();
 			},
 		});
+		this.startup.mark('register');
+	}
+
+	/** Opens the sealed settings and takes the sign-ins made for this device, once per run. */
+	private openSecrets(): Promise<void> {
+		this.secretsOpened ??= this.startup
+			.time('unlock', async () => {
+				await this.secrets.unlock();
+				await this.mcp.claimHandoffs();
+			})
+			.catch((error) => console.error(error));
+		return this.secretsOpened;
+	}
+
+	/** Connects the MCP servers, once per run. */
+	connectMcp(): Promise<void> {
+		return this.mcpFirstUse.start();
 	}
 
 	onunload() {

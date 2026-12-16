@@ -197,6 +197,7 @@ export class LibrarianView extends ItemView implements SessionViewer {
 		});
 		this.unsubscribeMcp = this.plugin.mcp.subscribe(() => this.renderMcpBanner());
 		this.renderMcpBanner();
+		void this.plugin.connectMcp();
 		this.unsubscribeHub = this.plugin.hub.subscribe(() => this.onHubChange());
 		this.registerEvent(
 			this.app.workspace.on('file-open', () => this.composer.renderActiveNote()),

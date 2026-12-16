@@ -537,7 +537,7 @@ export class LibrarianSettingTab extends PluginSettingTab {
 						servers.splice(to, 0, moved);
 						void this.save().then(() => this.refresh());
 					},
-					items: servers.map((server) => this.mcpServerRow(server)),
+					items: servers.map((server) => this.connecting(this.mcpServerRow(server))),
 				},
 			],
 		};
@@ -1272,9 +1272,11 @@ export class LibrarianSettingTab extends PluginSettingTab {
 			{
 				type: 'group',
 				items: [
-					this.advancedRow(
-						'Execution and listing',
-						'Show how each tool runs, and whether the model sees it upfront or finds it with tool_search.',
+					this.connecting(
+						this.advancedRow(
+							'Execution and listing',
+							'Show how each tool runs, and whether the model sees it upfront or finds it with tool_search.',
+						),
 					),
 				],
 			},
@@ -1378,6 +1380,20 @@ export class LibrarianSettingTab extends PluginSettingTab {
 						await this.plugin.recalculateUsage();
 					});
 				});
+			},
+		};
+	}
+
+	/**
+	 * A row of a page that shows the servers' state or tools: drawing it connects them, which
+	 * the app's start no longer does (issue #100).
+	 */
+	private connecting(row: Row): Row {
+		return {
+			...row,
+			render: (setting, group) => {
+				void this.plugin.connectMcp();
+				return row.render(setting, group);
 			},
 		};
 	}
