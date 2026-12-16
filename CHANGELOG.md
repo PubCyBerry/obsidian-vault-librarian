@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.24.0](https://github.com/PubCyBerry/obsidian-vault-librarian/compare/2.23.4...2.24.0) (2026-12-16)
+
+
+### Features
+
+* add codemode, scripts the model writes over its tools ([#103](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/103)) ([44e82cd](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/44e82cd0a79fa75a63704a1b5b1b17013c7f5aea))
+
+
+### Bug Fixes
+
+* **deps:** update Pi to 1.10.0 ([#101](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/101)) ([513aede](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/513aede78ffbf7f973b8824c303acdc1a63768c1))
+* start faster where an antivirus scans the bundle, and connect MCP servers on first use ([#104](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/104)) ([721dbfd](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/721dbfdf7d6e2946625d5c20d71a48f7695a0405))
+
 ## [2.23.4](https://github.com/PubCyBerry/obsidian-vault-librarian/compare/2.23.3...2.23.4) (2026-11-24)
 
 
