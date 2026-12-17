@@ -5,14 +5,13 @@
  */
 export function connectOnce(connect: () => Promise<void>, limitMs: number) {
 	let connected: Promise<void> | null = null;
+	let limit: Promise<void> | null = null;
 	let ready: Promise<void> | null = null;
 	const start = (): Promise<void> => {
 		if (!connected) {
 			connected = connect().catch((error) => console.error(error));
-			ready = Promise.race([
-				connected,
-				new Promise<void>((resolve) => window.setTimeout(resolve, limitMs)),
-			]);
+			limit = new Promise<void>((resolve) => window.setTimeout(resolve, limitMs));
+			ready = Promise.race([connected, limit]);
 		}
 		return connected;
 	};
@@ -23,6 +22,11 @@ export function connectOnce(connect: () => Promise<void>, limitMs: number) {
 		ready: (): Promise<void> => {
 			void start();
 			return ready!;
+		},
+		/** Starts it too; resolves `limitMs` after the connection began, for a turn's own wait. */
+		deadline: (): Promise<void> => {
+			void start();
+			return limit!;
 		},
 	};
 }

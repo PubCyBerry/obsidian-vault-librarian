@@ -6,7 +6,7 @@ import {
 	type StreamFn,
 } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai';
-
+import type { DiscoveryNamespace } from '@earendil-works/pi-codemode/discovery';
 import type { App } from 'obsidian';
 import type { CompactionResult, ContextManager, ContextUsage } from '../context/context-manager';
 import type { ToolPermissionManager } from '../permissions/tool-permission-manager';
@@ -28,17 +28,13 @@ import type {
 	SessionMetadata,
 } from '../session/session-types';
 import type { SecretStore } from '../storage/secret-store';
-import {
-	CODEMODE_NAME,
-	codemodeSection,
-	type ScriptHost,
-	withScriptOutputs,
-} from '../tools/codemode';
+import { CODEMODE_NAME, type PendingNamespace, type ScriptHost } from '../tools/codemode';
+import { type CodemodeView, codemodeSection, offeredTools } from '../tools/codemode-section';
 import { loadImage, type ScratchReader } from '../tools/media';
 import { withFileMutationQueue } from '../tools/mutation-queue';
 import { isBinaryPath, isWritableHiddenPath } from '../tools/path-policy';
 import { cutAt } from '../tools/registry';
-import type { LibrarianSettings, ThinkingLevel } from '../types';
+import type { LibrarianSettings, ThinkingLevel, ToolExposure } from '../types';
 import { appIsHidden, noteVisibility, whenVisible } from '../visibility';
 import type { AgentDefinition } from './agent-definitions';
 import { ApprovalQueue, type ApprovalRequest, type CallOrigin } from './approval-queue';
@@ -180,6 +176,15 @@ export interface ControllerDeps {
 	agentSlots?: Slots;
 	/** The conversation's shell scratch files, for a picture the model read from /tmp. */
 	scratch?: ScratchReader;
+	/**
+	 * How the model reaches each tool, the namespace of an MCP tool, and the MCP servers still
+	 * connecting, for codemode (codemode-section.ts). Without it the offered tools are `direct`.
+	 */
+	codemode?: {
+		exposureOf(name: string): ToolExposure;
+		namespaceOf?(name: string): DiscoveryNamespace | undefined;
+		pending?(): PendingNamespace[];
+	};
 }
 
 /** A snapshot's afterHash when the change removed the note; no content hash looks like it. */
@@ -530,9 +535,71 @@ export class AgentController {
 		return this.deps.permissions.getExposedTools(this.deps.tools());
 	}
 
-	/** The tools as the model is offered them: with what a script's call of each resolves to. */
+	/**
+	 * Every tool the agent may use, declared to the model or not: what its scripts can call (Pi:
+	 * the `direct`, `codemode` and `deferred` tools), and what an agent's own list comes from.
+	 */
+	reachableTools(): AgentTool[] {
+		// In the order they were registered, whatever tool_search turned on: the codemode section
+		// lists them in this order, and must not change when it does.
+		const registered = this.deps.permissions.getExposedTools(
+			this.deps.registeredTools?.() ?? [],
+		);
+		const names = new Set(registered.map((t) => t.name));
+		return [...registered, ...this.exposedTools().filter((t) => !names.has(t.name))];
+	}
+
+	exposureOf(name: string): ToolExposure {
+		const chosen = this.deps.codemode?.exposureOf(name);
+		if (chosen) return chosen;
+		return this.exposedTools().some((t) => t.name === name) ? 'direct' : 'deferred';
+	}
+
+	/** The MCP servers still connecting whose tools are not all declared. */
+	pendingNamespaces(): PendingNamespace[] {
+		return this.deps.codemode?.pending?.() ?? [];
+	}
+
+	/** What an agent's codemode section and offered tools are made from. */
+	codemodeView(
+		on: boolean,
+		callable: readonly AgentTool[],
+		pending: readonly PendingNamespace[] = this.pendingNamespaces(),
+	): CodemodeView {
+		const { mode, inlineBudget } = this.deps.settings().codemode;
+		const codemode = this.deps.codemode;
+		return {
+			on,
+			only: on && mode === 'only' && this.exposureOf(CODEMODE_NAME) === 'direct',
+			callable,
+			exposureOf: (name) => this.exposureOf(name),
+			namespaceOf: (name) => codemode?.namespaceOf?.(name),
+			pending: pending.map((p) => p.namespace),
+			budget: inlineBudget,
+		};
+	}
+
+	/**
+	 * The main agent's: codemode is on while it is registered and not Blocked, before tool_search
+	 * finds it too, so the section does not appear in the middle of a session.
+	 */
+	private mainView(): CodemodeView {
+		const on = this.deps.permissions
+			.getExposedTools(this.deps.registeredTools?.() ?? this.deps.tools())
+			.some((t) => t.name === CODEMODE_NAME);
+		return this.codemodeView(on, this.scriptTools());
+	}
+
+	/** No script inside a script, and no agents started from one. */
+	private scriptTools(): AgentTool[] {
+		return this.reachableTools().filter(
+			(t) => t.name !== CODEMODE_NAME && t.name !== SPAWN_AGENT_NAME,
+		);
+	}
+
+	/** The tools as the model is offered them beside codemode (codemode-section.ts). */
 	private modelTools(): Promise<AgentTool[]> {
-		return withScriptOutputs(this.exposedTools());
+		return offeredTools(this.exposedTools(), this.mainView());
 	}
 
 	async systemPrompt(): Promise<string> {
@@ -548,7 +615,7 @@ export class AgentController {
 			systemPrompt: systemPromptOf(s),
 			vaultAgentsMd: agentsMd,
 			skillCatalog: this.deps.skillCatalog(),
-			codemode: codemodeSection(this.exposedTools()),
+			codemode: await codemodeSection(this.mainView()),
 		});
 	}
 
@@ -1043,7 +1110,11 @@ export class AgentController {
 			this.setToolStatus(toolCallId, 'skipped');
 			return { block: true, reason: SKIPPED_RESULT };
 		}
-		if (!this.deps.tools().some((t) => t.name === name))
+		// A script reaches the tools the model is not offered too.
+		const known = origin
+			? [...this.deps.tools(), ...(this.deps.registeredTools?.() ?? [])]
+			: this.deps.tools();
+		if (!known.some((t) => t.name === name))
 			return { block: true, reason: `Tool ${name} not found` };
 		const gate = await this.authorize(
 			toolCallId,
@@ -1367,17 +1438,23 @@ export class AgentController {
 		if (!agent) throw new Error('No agent is running.');
 		const made: { name: string; args: unknown }[] = [];
 		this.scriptCalls.set(codemodeCallId, made);
-		// The tools the agent has now, with what tool_search turned on since its run began (the
-		// Pi agent's own list is the one it started with). No script inside a script, and no
+		// Every tool the agent may use, whether or not the model is offered it, as they are now:
+		// with the tools of a server that connected since. No script inside a script, and no
 		// agents started from one: an agent's row and its answer hang on a call the model made.
-		const tools = (sub ? sub.tools() : this.exposedTools()).filter(
-			(t) => t.name !== CODEMODE_NAME && t.name !== SPAWN_AGENT_NAME,
-		);
+		const toolsNow = () => (sub ? sub.scriptTools() : this.scriptTools());
+		const initial = toolsNow();
 		return {
-			tools,
+			tools: initial,
+			current: toolsNow,
+			// A sub-agent waits only for the servers whose tools it may have.
+			pending: sub ? sub.pending() : this.pendingNamespaces(),
 			store: () => scriptStore(sub ? sub.events() : this.events),
 			call: (id, name, args, signal) => {
 				made.push({ name, args });
+				// A tool Blocked since the script began is still found, for the gate to refuse.
+				const now = toolsNow();
+				const names = new Set(now.map((t) => t.name));
+				const tools = [...now, ...initial.filter((t) => !names.has(t.name))];
 				const messages = agent.state.messages;
 				return runToolCall(
 					{

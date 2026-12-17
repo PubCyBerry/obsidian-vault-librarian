@@ -8,6 +8,8 @@ import {
 	AgentManager,
 	agentKey,
 	BUILT_IN_AGENTS,
+	GENERAL_AGENT,
+	mayHaveToolsUnder,
 	parseAgentMd,
 	runSettingsOf,
 	toolsFor,
@@ -34,7 +36,7 @@ import type { TransportRouter } from '../src/provider/transport';
 import { SessionManager } from '../src/session/session-manager';
 import { SkillManager } from '../src/skills/skill-manager';
 import { SecretStore } from '../src/storage/secret-store';
-import { createCodemodeTool } from '../src/tools/codemode';
+import { createCodemodeTool, type PendingNamespace } from '../src/tools/codemode';
 import { isAgentsPath, isSkillsPath } from '../src/tools/path-policy';
 import { createVaultTools } from '../src/tools/registry';
 import { mergeSettings, newModel, newProvider, type ToolPermission } from '../src/types';
@@ -91,7 +93,8 @@ function harness(
 	files: Record<string, string> = {},
 	/** Places shared with another harness, as every session of a device shares them (LIB-FEAT-274). */
 	agentSlots?: Slots,
-	codemode = false,
+	/** Codemode, with the MCP servers still connecting when that is an object. */
+	codemode: boolean | { pending: PendingNamespace[] } = false,
 ) {
 	const app = new FakeApp();
 	app.vault.seed('notes/a.md', 'alpha\nbeta');
@@ -220,6 +223,9 @@ function harness(
 		hiddenFilesChanged: rescan,
 		agentSlots,
 		scratch,
+		...(typeof codemode === 'object'
+			? { codemode: { exposureOf: () => 'direct' as const, pending: () => codemode.pending } }
+			: {}),
 	});
 	const events: ControllerEvent[] = [];
 	controller.subscribe((e) => events.push(e));
@@ -719,6 +725,55 @@ describe('agent definitions (LIB-TEST-270)', () => {
 		};
 		expect(refusal.content[0]!.text).toMatch(/may not ask for approval/);
 		expect(h.app.vault.text('notes/q.md')).toBeUndefined();
+	});
+
+	it('a server still connecting is in the section of an agent that may have its tools only', async () => {
+		const narrow = '---\nname: narrow\ndescription: Reads.\ntools: read, codemode\n---\n';
+		const wide = '---\nname: wide\ndescription: Reads.\ntools: read, codemode, srv__*\n---\n';
+		const h = harness(
+			{
+				main: [
+					{
+						toolCalls: [
+							spawn('peek', 'Look.', { agent: 'narrow' }),
+							spawn('look', 'Look.', { agent: 'wide' }),
+						],
+					},
+					{ text: 'ok' },
+				],
+				peek: [{ text: 'Seen.' }],
+				look: [{ text: 'Seen.' }],
+			},
+			{ 'agent:narrow': 'always_allow', 'agent:wide': 'always_allow' },
+			{},
+			{ '.agents/agents/narrow.md': narrow, '.agents/agents/wide.md': wide },
+			undefined,
+			{ pending: [{ namespace: { name: 'srv' }, ready: () => new Promise(() => {}) }] },
+		);
+		await h.defs.scan();
+		await h.controller.send('go');
+		const system = (run: string) =>
+			(h.requests[run]![0]!.messages[0] as { content: string }).content;
+		const connecting = '\n- srv (connecting:';
+		expect(system('main')).toContain(connecting);
+		expect(system('look')).toContain(connecting);
+		expect(system('peek')).toContain('\n<codemode>\n');
+		expect(system('peek')).not.toContain(connecting);
+	});
+
+	it("which servers' tools an agent may have before they are there", () => {
+		const agent = (fields: object) => ({ ...GENERAL_AGENT, ...fields });
+		expect(mayHaveToolsUnder(agent({}), 'srv__')).toBe(true);
+		expect(mayHaveToolsUnder(agent({ tools: ['read'] }), 'srv__')).toBe(false);
+		for (const tools of [['srv__get'], ['srv__*'], ['srv*'], ['*'], ['srv__g*']])
+			expect(mayHaveToolsUnder(agent({ tools }), 'srv__')).toBe(true);
+		expect(mayHaveToolsUnder(agent({ tools: ['sr__*', 'srvx__*'] }), 'srv__')).toBe(false);
+		// A denial of one tool leaves the others.
+		expect(mayHaveToolsUnder(agent({ disallowedTools: ['srv__delete'] }), 'srv__')).toBe(true);
+		expect(mayHaveToolsUnder(agent({ disallowedTools: ['srv__*'] }), 'srv__')).toBe(false);
+		expect(mayHaveToolsUnder(agent({ tools: ['*'], disallowedTools: ['*'] }), 'srv__')).toBe(
+			false,
+		);
 	});
 
 	it("a script in a sub-agent has that agent's tools and limits, not the main agent's (LIB-TEST-334)", async () => {

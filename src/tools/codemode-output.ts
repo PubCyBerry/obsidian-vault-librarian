@@ -38,10 +38,15 @@ export type ResultItem =
 	| { type: 'image'; data: string; mimeType: string };
 
 /** Where a long output or an image goes: a /tmp file of the shell, by its path. */
+/**
+ * Saves a scratch file; `marks`, the lines that say it holds an MCP server's content, go with it,
+ * for read to put before whatever part of it it opens.
+ */
 export type SaveScratch = (
 	prefix: string,
 	extension: string,
 	data: string | Uint8Array,
+	marks?: string,
 ) => Promise<string>;
 
 /** Default token budget for script output. */
@@ -190,7 +195,7 @@ export async function truncateOutput(
 	let path: string | undefined;
 	try {
 		if (!save) throw new Error('there is no shell to keep it in');
-		path = await save('codemode', '.txt', marks + combined);
+		path = await save('codemode', '.txt', marks + combined, marks || undefined);
 		text += `\n\n[Full output: ${path} (read with offset/limit)]`;
 	} catch (error) {
 		text += `\n\n[Could not save the full output: ${error instanceof Error ? error.message : String(error)}]`;
@@ -219,12 +224,14 @@ function bytesOf(data: string): Uint8Array {
 /**
  * Save each image to a /tmp file and put a text item with its path before it: the model sees the
  * image but has no other way to reach its bytes. Images shown more than once are saved once.
- * `paths` gets the saved files, which the session log keeps to show the images again.
+ * `paths` gets the saved files, which the session log keeps to show the images again. `marks` go
+ * with each file, as with a saved output.
  */
 export async function saveImages(
 	items: readonly ResultItem[],
 	save: SaveScratch | undefined,
 	paths: string[],
+	marks = '',
 ): Promise<ResultItem[]> {
 	const labels = new Map<string, Promise<string>>();
 	const label = async ({ data, mimeType }: { data: string; mimeType: string }) => {
@@ -235,7 +242,7 @@ export async function saveImages(
 			const extension = IMAGE_EXTENSIONS[mimeType];
 			if (!extension) throw new Error(`no file extension for image type ${mimeType}`);
 			if (!save) throw new Error('there is no shell to keep it in');
-			const path = await save('codemode', extension, bytes);
+			const path = await save('codemode', extension, bytes, marks || undefined);
 			paths.push(path);
 			return `[Image saved to ${path} (${kind})]`;
 		} catch (error) {

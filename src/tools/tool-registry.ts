@@ -1,6 +1,7 @@
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { Type } from 'typebox';
-import { cutAt, fitCount } from './registry';
+import type { ToolExposure } from '../types';
+import { cutAt, fitCount, throwIfAborted } from './registry';
 
 export const TOOL_SEARCH_NAME = 'tool_search';
 export const DEFAULT_SEARCH_LIMIT = 5;
@@ -93,22 +94,42 @@ export interface RegisteredTool {
 	tool: AgentTool;
 	/** Where the tool comes from: `vault` or an MCP server name. */
 	source: string;
-	/** Deferred tools stay out of the model's list until tool_search activates them. */
-	deferred: boolean;
+	/**
+	 * How the model reaches it. `codemode` and `deferred` tools stay out of the model's list until
+	 * tool_search activates them; a `codemode` tool counts as `deferred` while no script can run.
+	 */
+	exposure: ToolExposure;
 }
 
 export interface ToolRegistryDeps {
 	/** Everything registered, fresh on every call (MCP servers connect and disconnect). */
 	registered: () => AgentTool[];
 	sourceOf: (tool: AgentTool) => string;
-	deferred: (tool: AgentTool) => boolean;
+	/** The exposure chosen for the tool. */
+	exposure: (tool: AgentTool) => ToolExposure;
+	/**
+	 * Whether codemode runs scripts: registered and not Blocked. Without it the model finds the
+	 * `codemode` tools with tool_search, as Pi lets it, and keeps them.
+	 */
+	scripts?: () => boolean;
 	/** Characters a tool_search result may take. */
 	budget?: () => number;
+	/**
+	 * Resolves once the MCP servers that were connecting have their tools there, or gave up, or
+	 * `signal` aborts.
+	 */
+	ready?: (signal?: AbortSignal) => Promise<void>;
+}
+
+/** Whether tool_search finds a tool of this exposure (Pi: `codemode` and `deferred`). */
+function searchable(exposure: ToolExposure): boolean {
+	return exposure !== 'direct';
 }
 
 /**
- * Splits what is registered from what the model sees. Deferred tools are found through
- * `tool_search` (BM25 over name, label and description) and stay visible for the session.
+ * Splits what is registered from what the model sees. Tools that are not `direct` are found
+ * through `tool_search` (BM25 over name, label and description) and stay visible for the
+ * session; it is offered while some are `deferred`.
  */
 export class ToolRegistry {
 	private readonly activated = new Set<string>();
@@ -116,15 +137,22 @@ export class ToolRegistry {
 	constructor(private readonly deps: ToolRegistryDeps) {}
 
 	entries(): RegisteredTool[] {
-		return this.deps.registered().map((tool) => ({
-			tool,
-			source: this.deps.sourceOf(tool),
-			deferred: this.deps.deferred(tool),
-		}));
+		const registered = this.deps.registered();
+		const scripts =
+			this.deps.scripts?.() ?? registered.some((tool) => tool.name === 'codemode');
+		return registered.map((tool) => {
+			const exposure = this.deps.exposure(tool);
+			return {
+				tool,
+				source: this.deps.sourceOf(tool),
+				exposure: exposure === 'codemode' && !scripts ? 'deferred' : exposure,
+			};
+		});
 	}
 
-	deferredEntries(): RegisteredTool[] {
-		return this.entries().filter((e) => e.deferred);
+	/** The tools tool_search finds. */
+	searchableEntries(): RegisteredTool[] {
+		return this.entries().filter((e) => searchable(e.exposure));
 	}
 
 	activatedNames(): string[] {
@@ -140,13 +168,13 @@ export class ToolRegistry {
 		this.activated.clear();
 	}
 
-	/** Direct tools, activated deferred tools, and tool_search while any deferred tool exists. */
+	/** Direct tools, the tools a search activated, and tool_search while any tool is deferred. */
 	visible(): AgentTool[] {
 		const entries = this.entries();
 		const out = entries
-			.filter((e) => !e.deferred || this.activated.has(e.tool.name))
+			.filter((e) => e.exposure === 'direct' || this.activated.has(e.tool.name))
 			.map((e) => e.tool);
-		if (entries.some((e) => e.deferred)) out.push(this.searchTool(entries));
+		if (entries.some((e) => e.exposure === 'deferred')) out.push(this.searchTool(entries));
 		return out;
 	}
 
@@ -154,7 +182,7 @@ export class ToolRegistry {
 		query: string,
 		limit = DEFAULT_SEARCH_LIMIT,
 	): { name: string; description: string; source: string }[] {
-		const deferred = this.deferredEntries();
+		const deferred = this.searchableEntries();
 		const index = new Bm25Index(
 			deferred.map((e) => ({
 				id: e.tool.name,
@@ -169,10 +197,12 @@ export class ToolRegistry {
 	}
 
 	private searchTool(entries: RegisteredTool[]): AgentTool {
-		// Names only, no schemas: enough for the model to know what exists and search for it.
+		// Names only, no schemas: enough for the model to know what exists and search for it. The
+		// codemode tools are the codemode section's to list.
 		const sources = new Map<string, string[]>();
 		for (const e of entries)
-			if (e.deferred) sources.set(e.source, [...(sources.get(e.source) ?? []), e.tool.name]);
+			if (e.exposure === 'deferred')
+				sources.set(e.source, [...(sources.get(e.source) ?? []), e.tool.name]);
 		const listing = [...sources]
 			.map(([name, tools]) => `- ${name}: ${tools.join(', ')}`)
 			.join('\n');
@@ -182,9 +212,13 @@ export class ToolRegistry {
 			label: 'Find tools',
 			description,
 			parameters: searchParameters('English keywords for what the tool should do.', 'tools'),
-			execute: async (_id, params) => {
+			execute: async (_id, params, signal) => {
 				const query = params.query.trim();
 				if (!query) throw new Error('query must not be empty');
+				// What a server that is still connecting has comes with it, as in Pi. Stop ends
+				// the wait, and nothing is searched.
+				await this.deps.ready?.(signal);
+				throwIfAborted(signal);
 				const matches = this.search(query, params.limit ?? DEFAULT_SEARCH_LIMIT);
 				this.activate(matches.map((m) => m.name));
 				// A server's description can run to kilobytes; the whole one comes with the tool.

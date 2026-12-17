@@ -25,6 +25,7 @@ import {
 	runSettingsOf,
 } from '../agent/agent-definitions';
 import { DEFAULT_SYSTEM_PROMPT, systemPromptOf } from '../agent/prompt';
+import { SPAWN_AGENT_NAME } from '../agent/subagent';
 import type LibrarianPlugin from '../main';
 import { apiKeySecretId, type McpStatus } from '../mcp/mcp-manager';
 import { clientSecretId } from '../mcp/oauth-provider';
@@ -36,11 +37,13 @@ import {
 import type { SessionSummary } from '../session/session-types';
 import { SKILL_SEARCH_NAME, SKILLS_GROUP_ID, type Skill, skillKey } from '../skills/skill-manager';
 import { PASSPHRASE_ID } from '../storage/secret-store';
+import { CODEMODE_NAME } from '../tools/codemode';
 import { TOOL_SEARCH_NAME } from '../tools/tool-registry';
 import {
 	DEFAULT_SETTINGS,
 	type McpServerConfig,
 	type ProviderConfig,
+	type ToolExposure,
 	type ToolPermission,
 } from '../types';
 import { segment, setChecked, steadyLabel } from '../ui/segmented';
@@ -1274,10 +1277,11 @@ export class LibrarianSettingTab extends PluginSettingTab {
 			{
 				type: 'group',
 				items: [
+					...this.codemodeRows(),
 					this.connecting(
 						this.advancedRow(
-							'Execution and listing',
-							'Show how each tool runs, and whether the model sees it upfront or finds it with tool_search.',
+							'Execution and exposure',
+							'Show how each tool runs, and how the model reaches it: declared upfront (Direct), called from codemode scripts (Codemode), or declared once tool_search finds it (Deferred).',
 						),
 					),
 				],
@@ -1343,7 +1347,7 @@ export class LibrarianSettingTab extends PluginSettingTab {
 					this.executionSelect(setting, tool);
 					// The two searches are how deferred things are found, so they are always listed.
 					if (tool !== TOOL_SEARCH_NAME && tool !== SKILL_SEARCH_NAME)
-						this.listingSelect(setting, tool);
+						this.exposureSelect(setting, tool);
 				}
 				this.permissionControl(setting, tool, hooks);
 			},
@@ -1470,6 +1474,30 @@ export class LibrarianSettingTab extends PluginSettingTab {
 		});
 	}
 
+	private exposureSelect(setting: Setting, key: string) {
+		setting.addDropdown((d) => {
+			d.selectEl.addClass('librarian-tool-exposure');
+			d.selectEl.setAttr('aria-label', `${key} exposure`);
+			// No script calls codemode or spawn_agent.
+			const scripted = key !== CODEMODE_NAME && key !== SPAWN_AGENT_NAME;
+			d.addOptions({
+				direct: 'Direct',
+				...(scripted ? { codemode: 'Codemode' } : {}),
+				deferred: 'Deferred',
+			})
+				.setValue(this.plugin.toolExposureOf(key))
+				.onChange((v) => {
+					const exposure = v as ToolExposure;
+					// Its default again: an MCP tool follows its server's choice from then on.
+					if (exposure === this.plugin.defaultExposureOf(key))
+						delete this.plugin.settings.toolExposure[key];
+					else this.plugin.settings.toolExposure[key] = exposure;
+					void this.save();
+				});
+		});
+	}
+
+	/** A skill is listed in the system prompt or found with skill_search. */
 	private listingSelect(setting: Setting, key: string) {
 		setting.addDropdown((d) => {
 			d.selectEl.addClass('librarian-tool-deferred');
@@ -1481,6 +1509,43 @@ export class LibrarianSettingTab extends PluginSettingTab {
 					void this.save();
 				});
 		});
+	}
+
+	/** Pi's codemode settings: what the codemode section lists, and how much of it it declares. */
+	private codemodeRows(): Row[] {
+		const c = this.plugin.settings.codemode;
+		return [
+			{
+				name: 'Codemode mode',
+				desc: "On: the Direct tools stay declared, and scripts call them too. Only: they leave the model's list, and the codemode section declares them for scripts instead. Only applies while codemode itself is Direct.",
+				aliases: ['codemode'],
+				render: (setting) =>
+					void setting.addDropdown((d) =>
+						d
+							.addOptions({ on: 'On', only: 'Only' })
+							.setValue(c.mode)
+							.onChange(async (v) => {
+								c.mode = v === 'only' ? 'only' : 'on';
+								await this.save();
+							}),
+					),
+			},
+			{
+				name: 'Codemode inline budget',
+				desc: "Tokens, at four characters each, the codemode section may spend on the declarations of the Codemode tools. Past it a tool is only named, and scripts look it up with api(). An MCP server's tools are always looked up so.",
+				aliases: ['codemode'],
+				render: (setting) =>
+					numberInput(
+						setting,
+						c.inlineBudget,
+						async (v) => {
+							c.inlineBudget = Math.max(0, Math.floor(v ?? 0));
+							await this.save();
+						},
+						'0',
+					),
+			},
+		];
 	}
 
 	// Context

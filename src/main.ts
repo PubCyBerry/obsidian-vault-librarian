@@ -15,6 +15,14 @@ import { SessionHub } from './agent/session-hub';
 import { createSpawnAgentTool, Slots, SPAWN_AGENT_NAME } from './agent/subagent';
 import { ContextManager } from './context/context-manager';
 import { connectOnce } from './mcp/connect-once';
+import {
+	defaultExposureOf,
+	mcpServerOf,
+	pendingServers,
+	toolExposureOf,
+	waitForServers,
+	waitForTurn,
+} from './mcp/exposure';
 import { desktopHttp, openInBrowser } from './mcp/loopback';
 import { apiKeySecretId, McpManager, untrustedPrefix } from './mcp/mcp-manager';
 import { clientSecretId, OAUTH_PROTOCOL_ACTION, serverIdFromState } from './mcp/oauth-provider';
@@ -41,12 +49,18 @@ import {
 } from './skills/skill-manager';
 import { StartupLog } from './startup-log';
 import { SecretStore } from './storage/secret-store';
-import { createCodemodeTool } from './tools/codemode';
+import { CODEMODE_NAME, createCodemodeTool, type PendingNamespace } from './tools/codemode';
 import { spawnScriptWorker } from './tools/codemode-spawn';
 import { isAgentsPath, isSkillsPath } from './tools/path-policy';
 import { createVaultTools, resultBudget, type ToolDeps } from './tools/registry';
 import { ToolRegistry } from './tools/tool-registry';
-import { DEFAULT_LISTED_TOOLS, type LibrarianSettings, mergeSettings } from './types';
+import {
+	DEFAULT_LISTED_TOOLS,
+	type LibrarianSettings,
+	type McpServerConfig,
+	mergeSettings,
+	type ToolExposure,
+} from './types';
 import { LibrarianView, VIEW_TYPE_LIBRARIAN } from './ui/chat-view';
 import { noteVisibility } from './visibility';
 import { WEBDAV_SECRET_ID, WebDavClient } from './webdav/webdav-client';
@@ -57,6 +71,15 @@ const DEVICE_ID_KEY = 'librarian-device-id';
 const TAKEN_HANDOFFS_KEY = 'librarian-taken-handoffs';
 /** How long after the MCP servers began to connect a turn still waits for their tools. */
 const MCP_WAIT_MS = 10_000;
+
+/**
+ * An MCP server's namespace in codemode: its id, which starts its tools' names, also found by its
+ * name. The server's instructions are not its description here: the section is in the system
+ * prompt, and what a server says is marked untrusted everywhere else.
+ */
+function serverNamespace(server: McpServerConfig): { name: string; aliases: string[] } {
+	return { name: server.id, aliases: server.name === server.id ? [] : [server.name] };
+}
 
 export default class LibrarianPlugin extends Plugin {
 	settings!: LibrarianSettings;
@@ -279,6 +302,7 @@ export default class LibrarianPlugin extends Plugin {
 				mutation,
 				describe: (path) => this.agentDefs.describe(path) ?? this.skills.describe(path),
 				scratch: (path) => shell.scratch(path),
+				scratchMarks: (path) => shell.marksOf(path),
 			};
 			const shell = new ShellSession({
 				app: this.app,
@@ -298,7 +322,8 @@ export default class LibrarianPlugin extends Plugin {
 				passBy: () => [this.sessions.sessionsDir, this.sessions.snapshotsDir],
 			});
 			// Everything registered, with the execution policy from settings applied; the registry
-			// decides which of these the model sees (deferred tools wait for tool_search).
+			// decides which of these the model sees (the tools that are not direct wait for
+			// tool_search, and scripts call them).
 			const registry = new ToolRegistry({
 				registered: () => {
 					const deferred = deferredSkills();
@@ -310,13 +335,17 @@ export default class LibrarianPlugin extends Plugin {
 						createCodemodeTool({
 							host: (id) => controller.scriptHost(id),
 							spawn: spawnScriptWorker,
-							untrusted: (name) => {
+							untrusted: (name, args) => {
 								const server = this.mcpServerNameOf(name);
-								return server ? untrustedPrefix(server) : null;
+								if (server) return untrustedPrefix(server);
+								const path = (args as { path?: unknown } | null)?.path;
+								return name === 'read' && typeof path === 'string'
+									? (shell.marksOf(path) ?? null)
+									: null;
 							},
 							namespaceOf: (name) => this.mcpNamespaceOf(name),
-							save: (prefix, extension, data) =>
-								shell.saveScratch(prefix, extension, data),
+							save: (prefix, extension, data, marks) =>
+								shell.saveScratch(prefix, extension, data, marks),
 							resultChars: () => resultBudget(this.settings),
 						}),
 						// With the agents it can start listed in its description.
@@ -348,8 +377,15 @@ export default class LibrarianPlugin extends Plugin {
 				sourceOf: (t) =>
 					this.mcpServerNameOf(t.name) ??
 					(t.name.startsWith('webdav_') ? 'WebDAV' : 'vault'),
-				deferred: (t) => this.toolDeferredOf(t.name),
+				exposure: (t) => this.toolExposureOf(t.name),
+				scripts: () => this.permissions.get(CODEMODE_NAME) !== 'blocked',
 				budget: () => resultBudget(this.settings),
+				// Every server, as Pi's tool_search waits for; Stop ends the wait.
+				ready: (signal) => {
+					void this.connectMcp();
+					const ids = this.settings.mcpServers.map((s) => s.id);
+					return waitForServers(this.mcp, ids, MCP_WAIT_MS, signal);
+				},
 			});
 			controller = new AgentController({
 				app: this.app,
@@ -377,7 +413,12 @@ export default class LibrarianPlugin extends Plugin {
 					return skillsSection(listed, deferred);
 				},
 				agentDefinition: (name) => this.agentDefs.get(name),
-				toolsReady: () => this.mcpFirstUse.ready(),
+				toolsReady: () => this.mcpReady(),
+				codemode: {
+					exposureOf: (name) => this.toolExposureOf(name),
+					namespaceOf: (name) => this.mcpNamespaceOf(name),
+					pending: () => this.mcpPending(),
+				},
 				hiddenFilesChanged: rescanHidden,
 				registeredTools: () => registry.entries().map((e) => e.tool),
 				readsOnly: (name) =>
@@ -674,17 +715,47 @@ export default class LibrarianPlugin extends Plugin {
 	 * the tool's name, also found by the server's name.
 	 */
 	mcpNamespaceOf(toolName: string): { name: string; aliases: string[] } | undefined {
-		const sep = toolName.indexOf('__');
-		if (sep < 0) return undefined;
-		const id = toolName.slice(0, sep);
-		const server = this.settings.mcpServers.find((s) => s.id === id);
-		if (!server) return undefined;
-		return { name: id, aliases: server.name === id ? [] : [server.name] };
+		const server = mcpServerOf(this.settings, toolName);
+		return server && serverNamespace(server);
+	}
+
+	/** How the model reaches a tool: its own choice, else its default (mcp/exposure.ts). */
+	toolExposureOf(name: string): ToolExposure {
+		return toolExposureOf(this.settings, name);
+	}
+
+	/** The exposure a tool has without a choice of its own. */
+	defaultExposureOf(name: string): ToolExposure {
+		return defaultExposureOf(this.settings, name);
 	}
 
 	/**
-	 * Deferred tools and skills are not listed to the model until tool_search or skill_search
-	 * finds them. By default only the vault search and edit tools, bash and skill_search are listed.
+	 * The MCP servers still connecting whose tools are not all declared: the codemode section
+	 * lists each as connecting, and a script's call of one of its tools waits for it.
+	 */
+	mcpPending(): PendingNamespace[] {
+		return pendingServers(this.settings, (id) => this.mcp.connecting(id)).map((server) => ({
+			namespace: serverNamespace(server),
+			ready: async (signal) => {
+				void this.connectMcp();
+				const state = await this.mcp.settled(server.id, signal);
+				if (state.status !== 'ready') throw new Error(state.message ?? state.status);
+			},
+		}));
+	}
+
+	/**
+	 * What a turn waits for before its request: the servers with `direct` tools, until
+	 * MCP_WAIT_MS after the servers began to connect (mcp/exposure.ts). It starts the others.
+	 */
+	private mcpReady(): Promise<void> {
+		void this.connectMcp();
+		return waitForTurn(this.settings, this.mcp, this.mcpFirstUse.deadline());
+	}
+
+	/**
+	 * Deferred skills are not listed to the model until skill_search finds them; by default none
+	 * is listed.
 	 */
 	toolDeferredOf(name: string): boolean {
 		return this.settings.toolDeferredByTool[name] ?? !DEFAULT_LISTED_TOOLS.has(name);

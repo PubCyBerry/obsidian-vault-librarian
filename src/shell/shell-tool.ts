@@ -6,7 +6,7 @@ import { cutAt, throwIfAborted, tool } from '../tools/registry';
 import { createObsidian, createPdfToText, createTr, REFUSED } from './commands';
 import { createCurl } from './curl';
 import { createGrep } from './grep';
-import { VAULT_ROOT, VaultFs } from './vault-fs';
+import { normalizeShellPath, VAULT_ROOT, VaultFs } from './vault-fs';
 
 /** stdout and stderr together; a shell's output matters most at the end. */
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -117,6 +117,8 @@ export class ShellSession {
 	 * of the conversation opened again must not take the name of one from before.
 	 */
 	private opening = openingMark();
+	/** The untrusted lines of the scratch files that hold an MCP server's content, by path. */
+	private readonly marks = new Map<string, string>();
 	/** Notes changed by the command now running, with the snapshot id opened for each. */
 	private readonly pending = new Map<string, string>();
 	/**
@@ -132,6 +134,7 @@ export class ShellSession {
 		this.fs = null;
 		this.saved = 0;
 		this.opening = openingMark();
+		this.marks.clear();
 	}
 
 	private filesystem(): VaultFs {
@@ -321,10 +324,21 @@ export class ShellSession {
 		prefix: string,
 		extension: string,
 		data: string | Uint8Array,
+		marks?: string,
 	): Promise<string> {
 		const path = `/tmp/${prefix}-${this.opening}-${++this.saved}${extension}`;
 		await this.filesystem().writeFile(path, data);
+		if (marks) this.marks.set(normalizeShellPath(path), marks);
 		return path;
+	}
+
+	/**
+	 * The untrusted lines of a scratch file saved with them, which read puts before what it opens
+	 * of the file, at any offset.
+	 */
+	marksOf(path: string): string | undefined {
+		// The shell reads /tmp//x and /tmp/./x as /tmp/x.
+		return this.marks.get(normalizeShellPath(path.trim()));
 	}
 
 	/** A scratch file's bytes, for the read tool; null when there is no file at that path. */

@@ -369,6 +369,31 @@ export class McpManager {
 		);
 	}
 
+	/**
+	 * Whether the server's tools may still come: it is enabled, and connecting or not tried yet in
+	 * this run (the servers connect when a chat or the settings first open).
+	 */
+	connecting(id: string): boolean {
+		if (!this.server(id)?.enabled) return false;
+		const status = this.states.get(id)?.status;
+		return status === undefined || status === 'connecting';
+	}
+
+	/** The server's state once it is no longer connecting, or when `signal` aborts. */
+	settled(id: string, signal?: AbortSignal): Promise<McpServerState> {
+		return new Promise((resolve) => {
+			const check = () => {
+				if (this.connecting(id) && !signal?.aborted) return;
+				off();
+				signal?.removeEventListener('abort', check);
+				resolve(this.state(id));
+			};
+			const off = this.subscribe(check);
+			signal?.addEventListener('abort', check, { once: true });
+			check();
+		});
+	}
+
 	async connectAll(): Promise<void> {
 		await Promise.all(this.servers().map((s) => this.connect(s.id)));
 	}
@@ -605,6 +630,9 @@ export class McpManager {
 		settings.mcpServers = settings.mcpServers.filter((s) => s.id !== id);
 		for (const name of Object.keys(settings.toolPermissions.byTool))
 			if (name.startsWith(`${id}__`)) delete settings.toolPermissions.byTool[name];
+		// A server added again under the id starts from its own exposure.
+		for (const name of Object.keys(settings.toolExposure))
+			if (name.startsWith(`${id}__`)) delete settings.toolExposure[name];
 		delete settings.oauthHandoffs?.[id];
 		await this.deps.save();
 		this.emit();
