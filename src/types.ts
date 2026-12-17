@@ -345,6 +345,24 @@ export const DEFAULT_SETTINGS: LibrarianSettings = {
 	readLineLimit: 200,
 };
 
+const EXPOSURES: ReadonlySet<unknown> = new Set<ToolExposure>(['direct', 'codemode', 'deferred']);
+
+function isExposure(value: unknown): value is ToolExposure {
+	return EXPOSURES.has(value);
+}
+
+/** Pi's `readMode` and `readInlineBudget`: `only` or `on`, and a budget that is a number of 0 or more. */
+function codemodeOf(stored: Partial<CodemodeSettings> | undefined): CodemodeSettings {
+	const budget = stored?.inlineBudget;
+	return {
+		mode: stored?.mode === 'only' ? 'only' : DEFAULT_SETTINGS.codemode.mode,
+		inlineBudget:
+			typeof budget === 'number' && Number.isFinite(budget) && budget >= 0
+				? budget
+				: DEFAULT_SETTINGS.codemode.inlineBudget,
+	};
+}
+
 /**
  * Before MCP tools had an exposure, a tool was listed or deferred (`toolDeferredByTool`): that
  * choice becomes its exposure, `direct` or `deferred`, and the skills keep theirs. A tool without
@@ -353,7 +371,10 @@ export const DEFAULT_SETTINGS: LibrarianSettings = {
 function exposureOf(
 	s: Partial<LibrarianSettings>,
 ): Pick<LibrarianSettings, 'toolDeferredByTool' | 'toolExposure'> {
-	const toolExposure = { ...(s.toolExposure ?? {}) };
+	// A value that is none of the three, such as Pi's `hidden` copied over, is dropped.
+	const toolExposure = Object.fromEntries(
+		Object.entries(s.toolExposure ?? {}).filter(([, e]) => isExposure(e)),
+	);
 	const toolDeferredByTool: Record<string, boolean> = {};
 	for (const [key, deferred] of Object.entries(s.toolDeferredByTool ?? {})) {
 		if (key.startsWith('skill:')) toolDeferredByTool[key] = deferred;
@@ -384,10 +405,14 @@ export function mergeSettings(stored: unknown): LibrarianSettings {
 		toolExecution: s.toolExecution ?? (legacySequential ? 'sequential' : 'parallel'),
 		toolExecutionByTool: { ...(s.toolExecutionByTool ?? {}) },
 		...exposureOf(s),
-		codemode: { ...DEFAULT_SETTINGS.codemode, ...(s.codemode ?? {}) },
+		codemode: codemodeOf(s.codemode),
 		toolPermissions: { byTool },
 		context: { ...DEFAULT_SETTINGS.context, ...(s.context ?? {}) },
-		mcpServers: (s.mcpServers ?? []).map((m) => ({ ...m, toolHashes: m.toolHashes ?? {} })),
+		mcpServers: (s.mcpServers ?? []).map(({ exposure, ...m }) => ({
+			...m,
+			...(isExposure(exposure) ? { exposure } : {}),
+			toolHashes: m.toolHashes ?? {},
+		})),
 		webdav: { ...DEFAULT_SETTINGS.webdav, ...(s.webdav ?? {}) },
 		subagentDefaults: { ...DEFAULT_SETTINGS.subagentDefaults, ...(s.subagentDefaults ?? {}) },
 		subagentSettings: { ...(s.subagentSettings ?? {}) },

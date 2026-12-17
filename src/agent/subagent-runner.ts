@@ -18,13 +18,19 @@ import type {
 	SessionEvent,
 	SessionEventInput,
 } from '../session/session-types';
-import { CODEMODE_NAME } from '../tools/codemode';
+import { CODEMODE_NAME, type PendingNamespace } from '../tools/codemode';
 import { type CodemodeView, codemodeSection, offeredTools } from '../tools/codemode-section';
 import { resultBudget } from '../tools/registry';
 import type { ThinkingLevel } from '../types';
 import { wasHiddenSince, whenVisible } from '../visibility';
 import type { AgentController, ToolCardStatus } from './agent-controller';
-import { type AgentDefinition, GENERAL_AGENT, runSettingsOf, toolsFor } from './agent-definitions';
+import {
+	type AgentDefinition,
+	GENERAL_AGENT,
+	mayHaveToolsUnder,
+	runSettingsOf,
+	toolsFor,
+} from './agent-definitions';
 import { systemPromptOf } from './prompt';
 import {
 	forkMessages,
@@ -59,10 +65,11 @@ export function wrapUpPrompt(reason: string): string {
 	return `${reason}. Do not call any more tools. Answer the task now with what you have found so far: what you established, with the notes it rests on, and what is left undone.`;
 }
 
-/** A sub-agent's Pi agent, what its scripts can call, and its log. */
+/** A sub-agent's Pi agent, what its scripts can call and wait for, and its log. */
 interface SubagentScripts {
 	agent: Agent;
 	scriptTools: () => AgentTool[];
+	pending: () => PendingNamespace[];
 	events: () => IndexedEvent[];
 }
 
@@ -377,10 +384,14 @@ export class SubagentRunner {
 				registered(),
 				c.deps.readsOnly ?? (() => false),
 			).filter((t) => t.name !== SPAWN_AGENT_NAME && t.name !== CODEMODE_NAME);
+		// The servers still connecting whose tools its definition lets it have.
+		const pending = () =>
+			c.pendingNamespaces().filter((p) => mayHaveToolsUnder(def, `${p.namespace.name}__`));
 		const view = () =>
 			c.codemodeView(
 				tools().some((t) => t.name === CODEMODE_NAME),
 				scriptTools(),
+				pending(),
 			);
 		const prompt = await this.agentPrompt(def, state.title, tools(), view());
 		const offered = () => offeredTools(tools(), view());
@@ -441,7 +452,7 @@ export class SubagentRunner {
 				context: { messages: ctx.context.messages, tools: await offered() },
 			}),
 		});
-		this.piAgents.set(state, { agent, scriptTools, events: () => state.events });
+		this.piAgents.set(state, { agent, scriptTools, pending, events: () => state.events });
 		agent.subscribe(async (event) => {
 			if (event.type === 'turn_start') requestStart = Date.now();
 			else if (

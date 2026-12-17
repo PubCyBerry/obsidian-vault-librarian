@@ -207,8 +207,29 @@ describe('settings pages', () => {
 			notion__search: 'direct',
 		});
 		expect(moved.toolDeferredByTool).toEqual({ 'skill:a': true });
-		// Pi's defaults.
+		// Pi's defaults, and Pi's readMode and readInlineBudget for what is stored.
 		expect(mergeSettings({}).codemode).toEqual({ mode: 'on', inlineBudget: 0 });
+		expect(
+			mergeSettings({ codemode: { mode: 'ONLY', inlineBudget: -1 } as never }).codemode,
+		).toEqual({ mode: 'on', inlineBudget: 0 });
+		expect(
+			mergeSettings({ codemode: { mode: 'only', inlineBudget: null } as never }).codemode,
+		).toEqual({ mode: 'only', inlineBudget: 0 });
+		expect(mergeSettings({ codemode: { inlineBudget: 1500 } } as never).codemode).toEqual({
+			mode: 'on',
+			inlineBudget: 1500,
+		});
+		// An exposure that is none of the three, such as Pi's hidden, is dropped.
+		const pasted = mergeSettings({
+			toolExposure: { ls: 'hidden', bash: 'deferred' },
+			mcpServers: [
+				{ id: 'a', name: 'A', url: 'https://a.example', enabled: true, exposure: 'hidden' },
+				{ id: 'b', name: 'B', url: 'https://b.example', enabled: true, exposure: 'direct' },
+			],
+		} as never);
+		expect(pasted.toolExposure).toEqual({ bash: 'deferred' });
+		expect(pasted.mcpServers.map((s) => s.exposure)).toEqual([undefined, 'direct']);
+		expect('exposure' in pasted.mcpServers[0]!).toBe(false);
 		expect(mergeSettings({ codemode: { mode: 'only' } }).codemode).toEqual({
 			mode: 'only',
 			inlineBudget: 0,

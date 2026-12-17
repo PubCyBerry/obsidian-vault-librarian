@@ -15,6 +15,14 @@ import { SessionHub } from './agent/session-hub';
 import { createSpawnAgentTool, Slots, SPAWN_AGENT_NAME } from './agent/subagent';
 import { ContextManager } from './context/context-manager';
 import { connectOnce } from './mcp/connect-once';
+import {
+	defaultExposureOf,
+	mcpServerOf,
+	pendingServers,
+	toolExposureOf,
+	waitForServers,
+	waitForTurn,
+} from './mcp/exposure';
 import { desktopHttp, openInBrowser } from './mcp/loopback';
 import { apiKeySecretId, McpManager, untrustedPrefix } from './mcp/mcp-manager';
 import { clientSecretId, OAUTH_PROTOCOL_ACTION, serverIdFromState } from './mcp/oauth-provider';
@@ -332,7 +340,7 @@ export default class LibrarianPlugin extends Plugin {
 								if (server) return untrustedPrefix(server);
 								const path = (args as { path?: unknown } | null)?.path;
 								return name === 'read' && typeof path === 'string'
-									? (shell.marksOf(path.trim()) ?? null)
+									? (shell.marksOf(path) ?? null)
 									: null;
 							},
 							namespaceOf: (name) => this.mcpNamespaceOf(name),
@@ -372,7 +380,12 @@ export default class LibrarianPlugin extends Plugin {
 				exposure: (t) => this.toolExposureOf(t.name),
 				scripts: () => this.permissions.get(CODEMODE_NAME) !== 'blocked',
 				budget: () => resultBudget(this.settings),
-				ready: () => this.mcpSettled(MCP_WAIT_MS),
+				// Every server, as Pi's tool_search waits for; Stop ends the wait.
+				ready: (signal) => {
+					void this.connectMcp();
+					const ids = this.settings.mcpServers.map((s) => s.id);
+					return waitForServers(this.mcp, ids, MCP_WAIT_MS, signal);
+				},
 			});
 			controller = new AgentController({
 				app: this.app,
@@ -702,40 +715,18 @@ export default class LibrarianPlugin extends Plugin {
 	 * the tool's name, also found by the server's name.
 	 */
 	mcpNamespaceOf(toolName: string): { name: string; aliases: string[] } | undefined {
-		const server = this.mcpServerOf(toolName);
+		const server = mcpServerOf(this.settings, toolName);
 		return server && serverNamespace(server);
 	}
 
-	/** The MCP server whose tool this is: its id starts the tool's name. */
-	private mcpServerOf(toolName: string): McpServerConfig | undefined {
-		const sep = toolName.indexOf('__');
-		if (sep < 0) return undefined;
-		const id = toolName.slice(0, sep);
-		return this.settings.mcpServers.find((s) => s.id === id);
-	}
-
-	/**
-	 * How the model reaches a tool: the tool's own choice, else for an MCP tool its server's
-	 * (`codemode` unless set, as in Pi), else `direct` for the vault search and edit tools, bash,
-	 * codemode, skill_search and spawn_agent and `deferred` for the rest.
-	 */
+	/** How the model reaches a tool: its own choice, else its default (mcp/exposure.ts). */
 	toolExposureOf(name: string): ToolExposure {
-		return this.settings.toolExposure[name] ?? this.defaultExposureOf(name);
+		return toolExposureOf(this.settings, name);
 	}
 
 	/** The exposure a tool has without a choice of its own. */
 	defaultExposureOf(name: string): ToolExposure {
-		const server = this.mcpServerOf(name);
-		if (server) return server.exposure ?? 'codemode';
-		return DEFAULT_LISTED_TOOLS.has(name) ? 'direct' : 'deferred';
-	}
-
-	/** The exposures a server's tools can have, known before it connects (Pi). */
-	private mcpExposures(server: McpServerConfig): Set<ToolExposure> {
-		const out = new Set<ToolExposure>([server.exposure ?? 'codemode']);
-		for (const [name, exposure] of Object.entries(this.settings.toolExposure))
-			if (name.startsWith(`${server.id}__`)) out.add(exposure);
-		return out;
+		return defaultExposureOf(this.settings, name);
 	}
 
 	/**
@@ -743,47 +734,23 @@ export default class LibrarianPlugin extends Plugin {
 	 * lists each as connecting, and a script's call of one of its tools waits for it.
 	 */
 	mcpPending(): PendingNamespace[] {
-		return this.settings.mcpServers
-			.filter((server) => {
-				const exposures = this.mcpExposures(server);
-				return (
-					this.mcp.connecting(server.id) &&
-					(exposures.has('codemode') || exposures.has('deferred'))
-				);
-			})
-			.map((server) => ({
-				namespace: serverNamespace(server),
-				ready: async (signal) => {
-					void this.connectMcp();
-					const state = await this.mcp.settled(server.id, signal);
-					if (state.status !== 'ready') throw new Error(state.message ?? state.status);
-				},
-			}));
+		return pendingServers(this.settings, (id) => this.mcp.connecting(id)).map((server) => ({
+			namespace: serverNamespace(server),
+			ready: async (signal) => {
+				void this.connectMcp();
+				const state = await this.mcp.settled(server.id, signal);
+				if (state.status !== 'ready') throw new Error(state.message ?? state.status);
+			},
+		}));
 	}
 
 	/**
-	 * What a turn waits for before its request: the servers when some of their tools are declared
-	 * (`direct`), as Pi's first prompt waits only for those. Scripts and tool_search wait for the
-	 * others when they need them.
+	 * What a turn waits for before its request: the servers with `direct` tools, until
+	 * MCP_WAIT_MS after the servers began to connect (mcp/exposure.ts). It starts the others.
 	 */
 	private mcpReady(): Promise<void> {
-		const direct = this.settings.mcpServers.some(
-			(server) => server.enabled && this.mcpExposures(server).has('direct'),
-		);
-		if (direct) return this.mcpFirstUse.ready();
 		void this.connectMcp();
-		return Promise.resolve();
-	}
-
-	/** Resolves once no MCP server is connecting, or after `ms`. */
-	private async mcpSettled(ms: number): Promise<void> {
-		void this.connectMcp();
-		const stop = new AbortController();
-		const timer = window.setTimeout(() => stop.abort(), ms);
-		await Promise.all(
-			this.settings.mcpServers.map((server) => this.mcp.settled(server.id, stop.signal)),
-		);
-		window.clearTimeout(timer);
+		return waitForTurn(this.settings, this.mcp, this.mcpFirstUse.deadline());
 	}
 
 	/**

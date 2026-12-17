@@ -6,7 +6,7 @@ import { cutAt, throwIfAborted, tool } from '../tools/registry';
 import { createObsidian, createPdfToText, createTr, REFUSED } from './commands';
 import { createCurl } from './curl';
 import { createGrep } from './grep';
-import { VAULT_ROOT, VaultFs } from './vault-fs';
+import { normalizeShellPath, VAULT_ROOT, VaultFs } from './vault-fs';
 
 /** stdout and stderr together; a shell's output matters most at the end. */
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -328,7 +328,7 @@ export class ShellSession {
 	): Promise<string> {
 		const path = `/tmp/${prefix}-${this.opening}-${++this.saved}${extension}`;
 		await this.filesystem().writeFile(path, data);
-		if (marks) this.marks.set(path, marks);
+		if (marks) this.marks.set(normalizeShellPath(path), marks);
 		return path;
 	}
 
@@ -337,7 +337,8 @@ export class ShellSession {
 	 * of the file, at any offset.
 	 */
 	marksOf(path: string): string | undefined {
-		return this.marks.get(path);
+		// The shell reads /tmp//x and /tmp/./x as /tmp/x.
+		return this.marks.get(normalizeShellPath(path.trim()));
 	}
 
 	/** A scratch file's bytes, for the read tool; null when there is no file at that path. */

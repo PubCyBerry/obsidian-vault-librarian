@@ -1358,18 +1358,21 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 					],
 				},
 				{ text: 'ok' },
+				{ text: 'again' },
 			],
 			{ tool_search: 'always_allow' },
 			{},
 			{ codemode: true, deferred: ['codemode'] },
 		);
 		await h.controller.send('hi');
+		await h.controller.send('more');
 		const prompts = h.requests.map((r) => (r.messages[0] as { content: string }).content);
 		expect(prompts[0]).toContain('\n<codemode>\n- codemode: Run JavaScript');
 		expect(toolNames(h.requests[0]!)).not.toContain('codemode');
-		expect(toolNames(h.requests[1]!)).toContain('codemode');
-		// The prompt the cache holds is not rewritten when tool_search finds codemode.
-		expect(prompts[1]).toBe(prompts[0]);
+		expect(toolNames(h.requests[2]!)).toContain('codemode');
+		// The prompt the cache holds is not rewritten when tool_search finds codemode: the next
+		// turn builds the same one.
+		expect(prompts[2]).toBe(prompts[0]);
 	});
 
 	it("keeps a codemode tool out of the model's list, lists its server in the section, and lets a script call it", async () => {
@@ -1454,6 +1457,81 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 		// Deferred, codemode is not what the model has to start with: mode only waits for it.
 		const waiting = await prompt({ mode: 'only', inlineBudget: 0 }, { codemode: 'deferred' });
 		expect(waiting.tools).toEqual(expect.arrayContaining(['read']));
+	});
+
+	it('keeps the order of the tools in the section when tool_search turns on the later of two', async () => {
+		const h = harness(
+			[
+				{
+					toolCalls: [
+						{ name: 'tool_search', args: { query: 'grep', limit: 1 }, id: 'ts' },
+					],
+				},
+				{ text: 'ok' },
+				{ text: 'again' },
+			],
+			{ tool_search: 'always_allow' },
+			{},
+			{ codemode: true, exposure: { find: 'codemode', grep: 'codemode', write: 'deferred' } },
+		);
+		await h.controller.send('hi');
+		// The next turn builds its system prompt again, with grep turned on.
+		await h.controller.send('more');
+		const prompts = h.requests.map((r) => (r.messages[0] as { content: string }).content);
+		expect(prompts[0]).toContain('\nTools scripts can call: find, grep\n');
+		expect(toolNames(h.requests[2]!)).toContain('grep');
+		expect(toolNames(h.requests[2]!)).not.toContain('find');
+		expect(prompts[2]).toBe(prompts[0]);
+	});
+
+	it("a script's call of a Codemode MCP tool asks under Approval and is refused under Blocked", async () => {
+		let runs = 0;
+		const get = {
+			name: 'srv__get',
+			label: 'Get',
+			description: 'Get a page of the server.',
+			parameters: { type: 'object', properties: { id: { type: 'number' } } },
+			execute: async (_id: string, args: { id: number }) => {
+				runs++;
+				return { content: [{ type: 'text', text: `page ${args.id}` }], details: undefined };
+			},
+		} as unknown as AgentTool;
+		const run = (permission: ToolPermission) =>
+			harness(
+				[
+					{
+						toolCalls: [
+							{
+								name: 'codemode',
+								args: { code: `return await tools.srv__get({ id: 7 });` },
+								id: 'cm',
+							},
+						],
+					},
+					{ text: 'done' },
+				],
+				{ codemode: 'always_allow', srv__get: permission },
+				{},
+				{ codemode: true, exposure: { srv__get: 'codemode' }, more: () => [get] },
+			);
+		const asking = run('approval_required');
+		const asked = asking.autoApprove('approve');
+		await asking.controller.send('get page 7');
+		expect(asked).toEqual(['srv__get']);
+		expect(runs).toBe(1);
+		const blocked = run('blocked');
+		const none = blocked.autoApprove('approve');
+		await blocked.controller.send('get page 7');
+		expect(none).toEqual([]);
+		expect(runs).toBe(1);
+		const logged = (await sessions(blocked)).find(
+			(e) => e.type === 'tool_result' && e.name === 'codemode',
+		) as SessionEvent & { content: string };
+		expect(logged.content).toMatch(/^Script failed/);
+		// Blocked takes it away from scripts too: its server is not in the section.
+		expect((blocked.requests[0]!.messages[0] as { content: string }).content).not.toContain(
+			'\n- srv\n',
+		);
 	});
 
 	it('lists a server still connecting as connecting in the section', async () => {

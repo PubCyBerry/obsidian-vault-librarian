@@ -252,6 +252,20 @@ export function matchesTool(name: string, patterns: readonly string[]): boolean 
 }
 
 /**
+ * Whether an agent may get some tool whose name starts with `prefix`, such as an MCP server's
+ * `<id>__`, before any is there: one of its `tools` could name one, and no `disallowedTools`
+ * pattern denies them all.
+ */
+export function mayHaveToolsUnder(agent: AgentDefinition, prefix: string): boolean {
+	const all = (p: string) => p.endsWith('*') && prefix.startsWith(p.slice(0, -1));
+	if (agent.disallowedTools?.some(all)) return false;
+	if (!agent.tools) return true;
+	return agent.tools.some((p) =>
+		p.endsWith('*') ? all(p) || p.slice(0, -1).startsWith(prefix) : p.startsWith(prefix),
+	);
+}
+
+/**
  * The tools an agent gets. Without its own list it gets `visible`, what the main agent sees; with
  * one it chooses from `registered`, deferred tools included. The denied ones go first, as in
  * Claude Code; `plan` keeps only tools that read.

@@ -540,12 +540,13 @@ export class AgentController {
 	 * the `direct`, `codemode` and `deferred` tools), and what an agent's own list comes from.
 	 */
 	reachableTools(): AgentTool[] {
-		const offered = this.exposedTools();
-		const names = new Set(offered.map((t) => t.name));
-		const rest = this.deps.permissions
-			.getExposedTools(this.deps.registeredTools?.() ?? [])
-			.filter((t) => !names.has(t.name));
-		return [...offered, ...rest];
+		// In the order they were registered, whatever tool_search turned on: the codemode section
+		// lists them in this order, and must not change when it does.
+		const registered = this.deps.permissions.getExposedTools(
+			this.deps.registeredTools?.() ?? [],
+		);
+		const names = new Set(registered.map((t) => t.name));
+		return [...registered, ...this.exposedTools().filter((t) => !names.has(t.name))];
 	}
 
 	exposureOf(name: string): ToolExposure {
@@ -554,8 +555,17 @@ export class AgentController {
 		return this.exposedTools().some((t) => t.name === name) ? 'direct' : 'deferred';
 	}
 
+	/** The MCP servers still connecting whose tools are not all declared. */
+	pendingNamespaces(): PendingNamespace[] {
+		return this.deps.codemode?.pending?.() ?? [];
+	}
+
 	/** What an agent's codemode section and offered tools are made from. */
-	codemodeView(on: boolean, callable: readonly AgentTool[]): CodemodeView {
+	codemodeView(
+		on: boolean,
+		callable: readonly AgentTool[],
+		pending: readonly PendingNamespace[] = this.pendingNamespaces(),
+	): CodemodeView {
 		const { mode, inlineBudget } = this.deps.settings().codemode;
 		const codemode = this.deps.codemode;
 		return {
@@ -564,7 +574,7 @@ export class AgentController {
 			callable,
 			exposureOf: (name) => this.exposureOf(name),
 			namespaceOf: (name) => codemode?.namespaceOf?.(name),
-			pending: (codemode?.pending?.() ?? []).map((p) => p.namespace),
+			pending: pending.map((p) => p.namespace),
 			budget: inlineBudget,
 		};
 	}
@@ -1436,7 +1446,8 @@ export class AgentController {
 		return {
 			tools: initial,
 			current: toolsNow,
-			pending: this.deps.codemode?.pending?.() ?? [],
+			// A sub-agent waits only for the servers whose tools it may have.
+			pending: sub ? sub.pending() : this.pendingNamespaces(),
 			store: () => scriptStore(sub ? sub.events() : this.events),
 			call: (id, name, args, signal) => {
 				made.push({ name, args });

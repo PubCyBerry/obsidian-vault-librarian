@@ -129,6 +129,29 @@ describe('deferred tools (LIB-TEST-137)', () => {
 		expect(only.visible().map((t) => t.name)).toEqual(['read']);
 	});
 
+	it('Stop ends the wait for connecting servers at once, and nothing is searched', async () => {
+		let heard: AbortSignal | undefined;
+		const r = new ToolRegistry({
+			registered: () => tools,
+			sourceOf: () => 'vault',
+			exposure: (t) => (t.name.includes('__') ? 'deferred' : 'direct'),
+			// A server that never answers: only the signal ends the wait.
+			ready: (signal) =>
+				new Promise<void>((resolve) => {
+					heard = signal;
+					signal?.addEventListener('abort', () => resolve(), { once: true });
+				}),
+		});
+		const search = r.visible().find((t) => t.name === TOOL_SEARCH_NAME)!;
+		const stop = new AbortController();
+		const call = search.execute('id', { query: 'outline documents' } as never, stop.signal);
+		await Promise.resolve();
+		expect(heard).toBe(stop.signal);
+		stop.abort();
+		await expect(call).rejects.toThrow('Operation aborted');
+		expect(r.activatedNames()).toEqual([]);
+	});
+
 	it('hints at English when a non-ASCII query finds nothing', async () => {
 		const search = registry()
 			.visible()

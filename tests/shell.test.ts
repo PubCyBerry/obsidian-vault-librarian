@@ -710,6 +710,10 @@ describe('the bash tool result (LIB-TEST-267)', () => {
 		expect(JSON.parse(second.structured as string)).toMatchObject({ lines: [{ text: 'two' }] });
 		expect((await open({ path: picture })).text.startsWith(`${mark}{"path"`)).toBe(true);
 		expect((await open({ path: plain })).text.startsWith('{')).toBe(true);
+		// The shell reads /tmp//x and /tmp/./x as /tmp/x, and so does the mark.
+		const odd = text.replace('/tmp/', '/tmp/.//');
+		expect((await open({ path: odd, offset: 2 })).text.startsWith(mark)).toBe(true);
+		expect(session.marksOf(` ${odd}`)).toBe(mark);
 		session.reset();
 		expect(session.marksOf(text)).toBeUndefined();
 	});

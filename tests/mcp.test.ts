@@ -152,6 +152,39 @@ describe('MCP servers still connecting, for codemode (Pi)', () => {
 	});
 });
 
+describe('removing an MCP server', () => {
+	it("takes its tools' permissions and exposures with it", async () => {
+		const settings = mergeSettings({
+			mcpServers: [
+				{ id: 'outline', name: 'Outline', url: 'https://o.example/mcp', enabled: true },
+			],
+			toolExposure: {
+				outline__search: 'direct',
+				outline2__search: 'direct',
+				bash: 'deferred',
+			},
+			toolPermissions: { byTool: { outline__search: 'blocked', bash: 'approval_required' } },
+		});
+		const manager = new McpManager({
+			settings: () => settings,
+			save: async () => {},
+			secrets: { clear: () => {} } as unknown as SecretStore,
+			permissions: new ToolPermissionManager(
+				() => settings,
+				async () => undefined,
+			),
+			clientVersion: 'test',
+			open: () => {},
+			notice: () => {},
+		});
+		await manager.remove('outline');
+		expect(settings.mcpServers).toEqual([]);
+		expect(settings.toolExposure).toEqual({ outline2__search: 'direct', bash: 'deferred' });
+		expect(settings.toolPermissions.byTool.outline__search).toBeUndefined();
+		expect(settings.toolPermissions.byTool.bash).toBe('approval_required');
+	});
+});
+
 describe('MCP permission groups (LIB-TEST-108)', () => {
 	it('adds a group per server and never lets a destructive tool be always allowed', async () => {
 		const settings = mergeSettings({});

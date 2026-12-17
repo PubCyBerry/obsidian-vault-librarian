@@ -1517,7 +1517,7 @@ export class LibrarianSettingTab extends PluginSettingTab {
 		return [
 			{
 				name: 'Codemode mode',
-				desc: "On: the Direct tools stay declared, and scripts call them too. Only: they leave the model's list, and the codemode section declares them for scripts instead.",
+				desc: "On: the Direct tools stay declared, and scripts call them too. Only: they leave the model's list, and the codemode section declares them for scripts instead. Only applies while codemode itself is Direct.",
 				aliases: ['codemode'],
 				render: (setting) =>
 					void setting.addDropdown((d) =>

@@ -630,6 +630,9 @@ export class McpManager {
 		settings.mcpServers = settings.mcpServers.filter((s) => s.id !== id);
 		for (const name of Object.keys(settings.toolPermissions.byTool))
 			if (name.startsWith(`${id}__`)) delete settings.toolPermissions.byTool[name];
+		// A server added again under the id starts from its own exposure.
+		for (const name of Object.keys(settings.toolExposure))
+			if (name.startsWith(`${id}__`)) delete settings.toolExposure[name];
 		delete settings.oauthHandoffs?.[id];
 		await this.deps.save();
 		this.emit();

@@ -179,7 +179,7 @@ export class McpServerEditorModal extends Modal {
 			)
 			.addDropdown((d) =>
 				d
-					.addOptions({ codemode: 'Codemode', deferred: 'Deferred', direct: 'Direct' })
+					.addOptions({ direct: 'Direct', codemode: 'Codemode', deferred: 'Deferred' })
 					.setValue(this.draft.exposure ?? 'codemode')
 					.onChange((v) => {
 						// Codemode is the default, which is not stored.

@@ -1,7 +1,7 @@
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { Type } from 'typebox';
 import type { ToolExposure } from '../types';
-import { cutAt, fitCount } from './registry';
+import { cutAt, fitCount, throwIfAborted } from './registry';
 
 export const TOOL_SEARCH_NAME = 'tool_search';
 export const DEFAULT_SEARCH_LIMIT = 5;
@@ -114,8 +114,11 @@ export interface ToolRegistryDeps {
 	scripts?: () => boolean;
 	/** Characters a tool_search result may take. */
 	budget?: () => number;
-	/** Resolves once the MCP servers that were connecting have their tools there, or gave up. */
-	ready?: () => Promise<void>;
+	/**
+	 * Resolves once the MCP servers that were connecting have their tools there, or gave up, or
+	 * `signal` aborts.
+	 */
+	ready?: (signal?: AbortSignal) => Promise<void>;
 }
 
 /** Whether tool_search finds a tool of this exposure (Pi: `codemode` and `deferred`). */
@@ -209,11 +212,13 @@ export class ToolRegistry {
 			label: 'Find tools',
 			description,
 			parameters: searchParameters('English keywords for what the tool should do.', 'tools'),
-			execute: async (_id, params) => {
+			execute: async (_id, params, signal) => {
 				const query = params.query.trim();
 				if (!query) throw new Error('query must not be empty');
-				// What a server that is still connecting has comes with it, as in Pi.
-				await this.deps.ready?.();
+				// What a server that is still connecting has comes with it, as in Pi. Stop ends
+				// the wait, and nothing is searched.
+				await this.deps.ready?.(signal);
+				throwIfAborted(signal);
 				const matches = this.search(query, params.limit ?? DEFAULT_SEARCH_LIMIT);
 				this.activate(matches.map((m) => m.name));
 				// A server's description can run to kilobytes; the whole one comes with the tool.
