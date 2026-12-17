@@ -1292,9 +1292,11 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 		expect(await system({}, ['codemode'])).not.toContain('\n<codemode>\n');
 	});
 
-	it('the default system prompt leaves batching and filtering to codemode, not bash', () => {
+	it('the default system prompt and the bash tool leave batching and filtering to codemode', () => {
 		const bash = DEFAULT_SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('- bash '))!;
 		expect(bash).not.toMatch(/combine steps|filter a large result/);
+		const shell = createShellTool({} as ShellSession).description;
+		expect(shell).not.toMatch(/combine steps|filter a large result/);
 		expect(bash).toMatch(/curl[\s\S]*obsidian[\s\S]*pdftotext[\s\S]*Pipe/);
 		expect(DEFAULT_SYSTEM_PROMPT).toContain(
 			'\n- codemode, when listed, runs a script that calls your other tools. The <codemode> section below says when to use it.\n',

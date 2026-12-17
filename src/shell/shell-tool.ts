@@ -48,7 +48,7 @@ Three commands are specific to Obsidian:
 - pdftotext FILE.pdf - writes the text of a PDF to stdout, or to a file named instead of -, with -f and -l for the first and last page.
 - obsidian runs an Obsidian command, such as \`obsidian search query=... limit=5\`, \`obsidian command id=<command id>\` or \`obsidian backlinks path=<note> format=json\`. Run \`obsidian help\` to see what this vault offers. To look at the app itself, \`obsidian dev:errors\`, \`dev:console\`, \`dev:dom selector=...\` and \`dev:css selector=...\` read its errors, console, DOM and styles, and \`dev:screenshot path=...\` saves a PNG of the window (to /tmp when no path is given).
 
-Prefer the read, write and edit tools for ordinary note work: they show sources with line numbers and can be undone. Use this when you need to combine steps, filter a large result, or reach the web.`;
+Prefer the read, write and edit tools for ordinary note work: they show sources with line numbers and can be undone. Use this for what only the shell does: reach the web with curl, read a PDF with pdftotext, run an Obsidian command, and pipe a command's output through the text tools to keep only what you need.`;
 
 /**
  * The output as a terminal shows it. just-bash hands back bytes that are not all UTF-8, such as a
