@@ -18,6 +18,7 @@ import {
 	oauthSecretId,
 	type StoredOAuth,
 } from './oauth-provider';
+import { createMcpResultSchema } from './result-schema';
 import type { SharedSignIn, SharedSignIns } from './shared-signin';
 
 /** A call the server marks read-only or idempotent can be sent again without doing anything twice. */
@@ -790,6 +791,8 @@ export class McpManager {
 					label: `${server.name}: ${tool.title ?? tool.name}`,
 					description: `[${server.name}] ${tool.description ?? tool.name}`,
 					parameters: Type.Unsafe<Record<string, unknown>>(tool.inputSchema),
+					// A codemode script gets the whole result, as in Pi.
+					outputSchema: createMcpResultSchema(tool.outputSchema),
 					// Reads run side by side: parallel 401s share one token refresh (fetchFor).
 					executionMode: readsOnly(tool) ? 'parallel' : 'sequential',
 					execute: async (_toolCallId, args, signal) => {
@@ -824,11 +827,29 @@ export class McpManager {
 							result = await call();
 						}
 						const text = textOf(result.content);
+						// What a codemode script resolves to: the CallToolResult without `_meta`, also
+						// when it reports an error, which the model gets as an error result.
+						const { _meta: _ignored, ...scriptResult } = result as Record<
+							string,
+							unknown
+						>;
+						const structuredContent = scriptResult as Record<string, never>;
 						if (result.isError)
-							throw new Error(text || 'The MCP tool reported an error.');
+							return {
+								content: [
+									{
+										type: 'text',
+										text: text || 'The MCP tool reported an error.',
+									},
+								],
+								details: undefined,
+								structuredContent,
+								isError: true,
+							};
 						return {
 							content: [{ type: 'text', text: untrustedPrefix(server.name) + text }],
 							details: undefined,
+							structuredContent,
 						};
 					},
 				});

@@ -40,6 +40,20 @@ export interface ToolDeps {
 /** The largest picture read hands to the model. Providers refuse or shrink larger ones. */
 const IMAGE_MAX_BYTES = 5_000_000;
 
+/**
+ * What read gives a codemode script, as Pi's read (pi-coding-agent 1.10.0, MIT): the text the
+ * model gets (JSON here), or a picture as an image block with that text as its note.
+ */
+const READ_OUTPUT_SCHEMA = Type.Union([
+	Type.String(),
+	Type.Object({
+		type: Type.Literal('image'),
+		data: Type.String(),
+		mimeType: Type.String(),
+		note: Type.String(),
+	}),
+]);
+
 /** Keeps the typed parameters inside each tool while the registry hands out the erased shape. */
 export function tool<T extends TSchema>(t: AgentTool<T>): AgentTool {
 	return t;
@@ -555,6 +569,7 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 				}),
 			),
 		}),
+		outputSchema: READ_OUTPUT_SCHEMA,
 		async execute(_id, params, signal) {
 			throwIfAborted(signal);
 			const path =
@@ -574,12 +589,15 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 						`The picture is ${(data.length / 1e6).toFixed(1)} MB; pictures over ${IMAGE_MAX_BYTES / 1e6} MB are not read.`,
 					);
 				// The path in `details` is how the log finds the picture again (LIB-FEAT-303).
+				const note = JSON.stringify({ path, type, bytes: data.length });
+				const image = base64(data);
 				return {
 					content: [
-						{ type: 'text', text: JSON.stringify({ path, type, bytes: data.length }) },
-						{ type: 'image', data: base64(data), mimeType: type },
+						{ type: 'text', text: note },
+						{ type: 'image', data: image, mimeType: type },
 					],
 					details: { images: [path] },
+					structuredContent: { type: 'image', data: image, mimeType: type, note },
 				};
 			}
 			const file = deps.app.vault.getFileByPath(path);
@@ -607,7 +625,7 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 					text = await deps.app.vault.adapter.read(path);
 				} else throw new Error(`File not found: ${path}`);
 			}
-			return ok(
+			const result = ok(
 				lineWindow(
 					text,
 					params.offset ?? 1,
@@ -618,6 +636,8 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 						`Line ${line} has ${length} characters; the first ${shown} are shown. Read the rest with bash: sed -n '${line}p' ${shellQuote(path)} | cut -c ${shown + 1}-${shown * 2}`,
 				),
 			);
+			const [first] = result.content;
+			return { ...result, structuredContent: first?.type === 'text' ? first.text : '' };
 		},
 	});
 }

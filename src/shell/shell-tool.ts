@@ -10,9 +10,40 @@ import { VAULT_ROOT, VaultFs } from './vault-fs';
 
 /** stdout and stderr together; a shell's output matters most at the end. */
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+/**
+ * Characters of output a script gets whole; a longer one keeps its first and last halves, as Pi's
+ * bash gives programmatic callers 1 MiB.
+ */
+const SCRIPT_OUTPUT_MAX = 1024 * 1024;
 const MAX_MEMORY_FILE_BYTES = 64 * 1024 * 1024;
 
 export const STOPPED = 'The shell was stopped.';
+
+/**
+ * What a command gives a codemode script: the output schema of Pi's bash (pi-coding-agent 1.10.0,
+ * MIT). `output` is not cut to the model's result limit; a non-zero exit code is a value here too.
+ */
+export const BASH_OUTPUT_SCHEMA = Type.Object({
+	output: Type.String({ description: 'Combined stdout and stderr, possibly truncated' }),
+	truncated: Type.Boolean(),
+	full_output_path: Type.Optional(Type.String({ description: 'Full output, when truncated' })),
+	full_output_error: Type.Optional(
+		Type.String({
+			description: 'Why the full output could not be saved, when truncated and saving failed',
+		}),
+	),
+	exit_code: Type.Number(),
+	wall_time_seconds: Type.Number(),
+});
+
+export interface BashScriptResult {
+	output: string;
+	truncated: boolean;
+	full_output_path?: string;
+	full_output_error?: string;
+	exit_code: number;
+	wall_time_seconds: number;
+}
 
 export interface ShellDeps {
 	app: App;
@@ -149,7 +180,12 @@ export class ShellSession {
 		});
 	}
 
-	run(callId: string, command: string, timeoutSeconds: number, signal?: AbortSignal) {
+	async run(callId: string, command: string, timeoutSeconds: number, signal?: AbortSignal) {
+		return (await this.exec(callId, command, timeoutSeconds, signal)).text;
+	}
+
+	/** The output as the model gets it, and as a codemode script does. */
+	exec(callId: string, command: string, timeoutSeconds: number, signal?: AbortSignal) {
 		// ponytail: one shell for every agent, so commands queue; give each agent its own if they wait long.
 		const turn = this.running.then(() => this.runNow(callId, command, timeoutSeconds, signal));
 		this.running = turn.catch(() => undefined);
@@ -161,8 +197,10 @@ export class ShellSession {
 		command: string,
 		timeoutSeconds: number,
 		signal?: AbortSignal,
-	): Promise<string> {
+	): Promise<{ text: string; script: BashScriptResult }> {
 		if (signal?.aborted) throw new Error(STOPPED);
+		const started = Date.now();
+		const wall = () => Math.round((Date.now() - started) / 100) / 10;
 		this.call = { id: callId, signal };
 		const bash = this.shell(timeoutSeconds);
 		this.filesystem().beginCommand();
@@ -174,7 +212,11 @@ export class ShellSession {
 			// A refused or read-only vault write is reported by the filesystem, which the
 			// interpreter passes straight out; the script has already stopped at that point.
 			const message = error instanceof Error ? error.message : String(error);
-			return `Exit code: ${REFUSED}\nbash: ${message}\n`;
+			const output = `bash: ${message}\n`;
+			return {
+				text: `Exit code: ${REFUSED}\n${output}`,
+				script: { output, truncated: false, exit_code: REFUSED, wall_time_seconds: wall() },
+			};
 		} finally {
 			await this.closeSnapshots();
 		}
@@ -184,7 +226,48 @@ export class ShellSession {
 		const unsaid = this.filesystem().refusals.filter((r) => !said.includes(r));
 		const output = said + unsaid.map((r) => `bash: not changed: ${r}\n`).join('');
 		const head = result.exitCode === 0 ? '' : `Exit code: ${result.exitCode}\n`;
-		return head + (await this.fit(output));
+		const fitted = await this.fit(output);
+		return {
+			text: head + fitted.text,
+			script: {
+				...(await this.forScript(output, fitted.path)),
+				exit_code: result.exitCode,
+				wall_time_seconds: wall(),
+			},
+		};
+	}
+
+	/**
+	 * The output as a script gets it: whole up to SCRIPT_OUTPUT_MAX characters, else its first and
+	 * last halves around a marker, with where the whole of it is.
+	 */
+	private async forScript(
+		output: string,
+		saved?: string,
+	): Promise<
+		Pick<BashScriptResult, 'output' | 'truncated' | 'full_output_path' | 'full_output_error'>
+	> {
+		if (output.length <= SCRIPT_OUTPUT_MAX) return { output, truncated: false };
+		const half = SCRIPT_OUTPUT_MAX / 2;
+		const left = output.length - 2 * half;
+		const kept = `${output.slice(0, half)}\n[${left} characters left out here]\n${output.slice(-half)}`;
+		let path = saved;
+		let error: string | undefined;
+		if (!path) {
+			path = `/tmp/bash-${++this.saved}.out`;
+			try {
+				await this.filesystem().writeFile(path, output);
+			} catch (e) {
+				path = undefined;
+				error = e instanceof Error ? e.message : String(e);
+			}
+		}
+		return {
+			output: kept,
+			truncated: true,
+			...(path ? { full_output_path: path } : {}),
+			...(error ? { full_output_error: error } : {}),
+		};
 	}
 
 	/**
@@ -192,14 +275,16 @@ export class ShellSession {
 	 * start and an error at the end, and which one was wanted is not known here (LIB-FEAT-302).
 	 * The whole of it is parked in /tmp.
 	 */
-	private async fit(output: string): Promise<string> {
+	private async fit(output: string): Promise<{ text: string; path?: string }> {
 		const limit = Math.max(1000, this.deps.resultLimit() - 300);
-		if (output.length <= limit) return output;
+		if (output.length <= limit) return { text: output };
 		const path = `/tmp/bash-${++this.saved}.out`;
+		let written = true;
 		try {
 			await this.filesystem().writeFile(path, output);
 		} catch {
 			// Saving is a convenience; a failure here must not lose the parts we can still show.
+			written = false;
 		}
 		const half = Math.floor(limit / 2);
 		let head = cutAt(output, half);
@@ -209,7 +294,24 @@ export class ShellSession {
 		const firstBreak = tail.indexOf('\n');
 		if (firstBreak >= 0 && firstBreak < half / 2) tail = tail.slice(firstBreak + 1);
 		const left = output.length - head.length - tail.length;
-		return `${head}${head.endsWith('\n') ? '' : '\n'}[${left} characters left out here; the whole output is in ${path}: read it with the read tool, or with head, grep or sed]\n${tail}`;
+		return {
+			text: `${head}${head.endsWith('\n') ? '' : '\n'}[${left} characters left out here; the whole output is in ${path}: read it with the read tool, or with head, grep or sed]\n${tail}`,
+			...(written ? { path } : {}),
+		};
+	}
+
+	/**
+	 * Writes a scratch file under /tmp, numbered as the shell's own long outputs are, so read and
+	 * the shell open it: a codemode script's long output or image. Returns its path.
+	 */
+	async saveScratch(
+		prefix: string,
+		extension: string,
+		data: string | Uint8Array,
+	): Promise<string> {
+		const path = `/tmp/${prefix}-${++this.saved}${extension}`;
+		await this.filesystem().writeFile(path, data);
+		return path;
 	}
 
 	/** A scratch file's bytes, for the read tool; null when there is no file at that path. */
@@ -236,13 +338,23 @@ export function createShellTool(session: ShellSession): AgentTool {
 				}),
 			),
 		}),
+		outputSchema: BASH_OUTPUT_SCHEMA,
 		executionMode: 'sequential',
 		execute: async (callId, params, signal) => {
 			throwIfAborted(signal);
 			// Plain text: as a JSON string every line break and quote came escaped, and that longer
 			// text could pass the limit fit() had already met, so the tail it kept was cut off.
-			const output = await session.run(callId, params.command, params.timeout ?? 30, signal);
-			return { content: [{ type: 'text', text: output }], details: undefined };
+			const { text, script } = await session.exec(
+				callId,
+				params.command,
+				params.timeout ?? 30,
+				signal,
+			);
+			return {
+				content: [{ type: 'text', text }],
+				details: undefined,
+				structuredContent: script as unknown as Record<string, never>,
+			};
 		},
 	});
 }
