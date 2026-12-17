@@ -134,6 +134,11 @@ export type SessionEvent =
 			 * approvals and snapshots are events of their own, under each call's `id`.
 			 */
 			nestedCalls?: NestedToolCallRecord[];
+			/**
+			 * codemode: the keys a successful script changed with `store()`; `load()` reads them from
+			 * the results on the conversation's path.
+			 */
+			store?: { set: Record<string, unknown>; delete: string[] };
 	  }
 	| {
 			t: string;

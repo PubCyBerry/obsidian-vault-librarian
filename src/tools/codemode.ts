@@ -1,12 +1,15 @@
 import type { AgentTool, AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
 import type { NestedToolCallRecord } from '@earendil-works/pi-ai';
+import type { DiscoveryCatalog, DiscoveryNamespace } from '@earendil-works/pi-codemode/discovery';
 import type {
 	CodemodeRemote,
 	CodemodeRemoteMessage,
 	CodemodeRemoteReply,
 	CodemodeRemoteRequest,
 } from '@earendil-works/pi-codemode/portable';
+import { Platform } from 'obsidian';
 import { Type } from 'typebox';
+import type { SaveScratch, ScriptFailure, ScriptItem } from './codemode-output';
 import { cutAt, throwIfAborted, tool } from './registry';
 
 export const CODEMODE_NAME = 'codemode';
@@ -18,20 +21,38 @@ export const CODEMODE_NAME = 'codemode';
 const COMPUTE_LIMIT_MS = 10_000;
 /** How long a script's worker may take to start: to load its script and compile QuickJS. */
 const START_LIMIT_MS = 30_000;
-const MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
+/**
+ * Heap of a script's VM. Pi's 256 MiB on a computer; a phone keeps 64 MiB, since two scripts at
+ * that size beside the app's own memory can get the web view killed.
+ */
+const MEMORY_LIMIT_BYTES = (Platform.isMobile ? 64 : 256) * 1024 * 1024;
+/**
+ * Scripts that run at once, in every conversation and agent together, as in Pi: a third waits for
+ * one to end.
+ */
+const MAX_WORKERS = 2;
+/** How long a script waits for a free worker before it fails without running. */
+const WORKER_WAIT_MS = 60_000;
+/** Room in a result for its header, the truncation notes and the image paths. */
+const RESULT_NOTES_CHARS = 400;
+/** What a tool without an output schema resolves to in a script: its text. */
+const TEXT_OUTPUT_SCHEMA = { type: 'string' };
 /** A loop that only calls tools computes next to nothing; this ends it. */
 const MAX_CALLS = 1000;
 /** Arguments longer than this as JSON stay out of the session's record of a script's calls. */
 const RECORDED_ARGS_MAX = 2000;
 
 /**
- * Pi's `CODEMODE_DESCRIPTION` (pi-codemode 1.10.0, MIT) without what scripts here do not have yet:
- * `api()`, `image()`, `store()`/`load()` and the options line. Pi leaves the rest to its
- * docs/codemode.md, which the model here cannot read, so the last paragraph says it.
+ * Pi's `CODEMODE_DESCRIPTION` (pi-codemode 1.10.0, MIT), with the tools a script cannot call named
+ * and the `JSON.parse` hint for the tools here that return JSON as text. Pi points to its
+ * docs/codemode.md for the rest, which the model here cannot read, so the last line says what it
+ * needs of it. The `codemode` section lists no tools here (see codemodeSection), so the first line
+ * does not send the model to it.
  */
-const DESCRIPTION = `Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are \`await tools.<name>(args)\`: the tools you are offered, with \`_\` for each character of a name that is not valid in an identifier. Calls resolve to the text a direct call returns (\`JSON.parse\` it when it is JSON) and reject on failure with an Error that carries the tool's error text. Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script.
-Also: \`console.log()\`, \`exit()\`, \`ALL_TOOLS\` (every tool scripts can call, as \`{ name, description }\`).
-No network, files, timers or modules: a script reaches the outside world only through tools. Each call is allowed, asked about or blocked as a direct call is, and calls made before a failure are not undone. A script makes at most ${MAX_CALLS} calls and computes for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time it waits for its calls.`;
+const DESCRIPTION = `Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are \`await tools.<name>(args)\`: the tools you are offered except ${CODEMODE_NAME} and spawn_agent, with \`_\` for each character of a name that is not valid in an identifier. Calls resolve to JSON values, or text for tools without an output type (\`JSON.parse\` it when it is JSON), and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script.
+Before first use, \`return await api(...)\` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or \`{ query: "what you want to do", namespace? }\` to search. Ask for everything you need in one call; "…" marks text cut short.
+Also: \`console.log()\`, \`image(dataUrlOrImageBlock)\`, \`exit()\`, \`store(key, value)\`/\`load(key)\` across calls, an optional first line \`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}\`.
+No network, files, timers or modules: a script reaches the outside world only through tools. Each call is allowed, asked about or blocked as a direct call is, and calls made before a failure are not undone. A script makes at most ${MAX_CALLS} calls and computes for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time it waits for its calls. Output past the tool result limit is cut to its start and end, and the whole of it is saved under /tmp for read.`;
 
 /**
  * What Pi's codemode tool adds to the system prompt (`codemodeToolSystemPromptContribution` of
@@ -64,6 +85,11 @@ export function codemodeSection(tools: readonly { name: string }[]): string {
 export interface ScriptHost {
 	/** The tools a script may call: the other tools of the agent that runs it. */
 	tools: readonly AgentTool[];
+	/**
+	 * What `load()` reads: the values the agent's earlier scripts stored, on the conversation's
+	 * path as it is now (a rewind takes back what the scripts after it stored).
+	 */
+	store?(): Readonly<Record<string, unknown>>;
 	/** One call from the script, through that agent's permission and approval. */
 	call(
 		id: string,
@@ -185,10 +211,116 @@ function remoteOn(
 }
 
 /**
+ * The workers scripts run on, shared by every conversation and agent, as Pi's: a script waits in
+ * arrival order while all are taken, until its signal aborts or `timeoutMs` passes.
+ */
+export class WorkerSlots {
+	private active = 0;
+	private readonly waiting: (() => void)[] = [];
+
+	constructor(readonly max: number) {}
+
+	reserve(
+		signal: AbortSignal | undefined,
+		timeoutMs: number,
+	): Promise<'reserved' | 'aborted' | 'timeout'> {
+		if (signal?.aborted) return Promise.resolve('aborted');
+		return new Promise((resolve) => {
+			let timer: number | undefined;
+			const settle = (outcome: 'reserved' | 'aborted' | 'timeout') => {
+				window.clearTimeout(timer);
+				signal?.removeEventListener('abort', onAbort);
+				const index = this.waiting.indexOf(grant);
+				if (index >= 0) this.waiting.splice(index, 1);
+				resolve(outcome);
+			};
+			const grant = () => settle('reserved');
+			const onAbort = () => settle('aborted');
+			if (Number.isFinite(timeoutMs))
+				timer = window.setTimeout(() => settle('timeout'), timeoutMs);
+			this.waiting.push(grant);
+			signal?.addEventListener('abort', onAbort, { once: true });
+			this.admit();
+		});
+	}
+
+	release(): void {
+		this.active--;
+		this.admit();
+	}
+
+	private admit(): void {
+		while (this.waiting.length > 0 && this.active < this.max) {
+			this.active++;
+			this.waiting.shift()?.();
+		}
+	}
+}
+
+const WORKERS = new WorkerSlots(MAX_WORKERS);
+
+/** What a script's call of a tool resolves to, and its name in scripts: loaded with the first. */
+let scriptCalls:
+	| {
+			describe: (name: string, schema: unknown) => string | undefined;
+			id: (name: string) => string;
+	  }
+	| undefined;
+const withCallLine = new WeakMap<AgentTool, AgentTool>();
+
+/**
+ * The tools as the model is offered them beside codemode: each one a script gets other than text
+ * from (an output schema: bash, read, MCP tools) says what \`tools.<name>(args)\` resolves to, as
+ * Pi's mode \`on\` does (\`describeScriptCall\`). Without codemode among them, the tools as they are;
+ * pi-codemode's declarations load with the first list that has it.
+ */
+export async function withScriptOutputs(tools: AgentTool[]): Promise<AgentTool[]> {
+	if (!tools.some((t) => t.name === CODEMODE_NAME)) return tools;
+	if (!scriptCalls) {
+		const [{ describeToolOutput }, { toCodemodeIdentifier }] = await Promise.all([
+			import('@earendil-works/pi-codemode/declarations'),
+			import('@earendil-works/pi-codemode/names'),
+		]);
+		scriptCalls = {
+			describe: (name, schema) => describeToolOutput(name, schema as never),
+			id: toCodemodeIdentifier,
+		};
+	}
+	const { describe, id } = scriptCalls;
+	return tools.map((t) => {
+		if (t.name === CODEMODE_NAME || !t.outputSchema) return t;
+		let offered = withCallLine.get(t);
+		if (!offered) {
+			const output = describe(t.name, t.outputSchema);
+			offered = output
+				? {
+						...t,
+						description: `${t.description.trim()}\n\nCodemode: \`tools.${id(t.name)}(args)\` resolves to ${output}.`,
+					}
+				: t;
+			withCallLine.set(t, offered);
+		}
+		return offered;
+	});
+}
+
+/** What a script's result keeps beside its text, for the session's record. */
+export interface ScriptDetails {
+	nestedCalls: NestedToolCallRecord[];
+	/** The keys a successful script changed with `store()`. */
+	store?: { set: Record<string, unknown>; delete: string[] };
+	/** The images it showed, saved under /tmp. */
+	images?: string[];
+	/** The whole of an output cut to the budget. */
+	fullOutputPath?: string;
+}
+
+/**
  * Model-written code, run in a QuickJS VM compiled to WebAssembly, on a worker thread: it has no
  * way out but the tools it is given, each of those calls is judged as the model's own call would
  * be, and the app goes on while it computes (LIB-FEAT-333). `host` is asked once per script, for
- * the agent that made the call.
+ * the agent that made the call. Scripts, their globals and their results follow Pi's codemode
+ * (pi-coding-agent 1.10.0, docs/codemode.md); where they differ, the description says so.
  */
 export function createCodemodeTool(deps: {
 	host: (toolCallId: string) => ScriptHost;
@@ -199,8 +331,16 @@ export function createCodemodeTool(deps: {
 	 * does: taken off for the script, which parses the rest, and put before the script's result.
 	 */
 	untrusted?: (toolName: string) => string | null;
+	/** The namespace a tool belongs to, for `api()`: an MCP server's tools are under its id. */
+	namespaceOf?: (toolName: string) => DiscoveryNamespace | undefined;
+	/** Saves a long output or an image under the shell's /tmp, which read opens. */
+	save?: SaveScratch;
+	/** Characters one result may take before the controller cuts it. */
+	resultChars?: () => number;
 	computeLimitMs?: number;
 	startLimitMs?: number;
+	workers?: WorkerSlots;
+	workerWaitMs?: number;
 }): AgentTool {
 	return tool({
 		name: CODEMODE_NAME,
@@ -213,32 +353,107 @@ export function createCodemodeTool(deps: {
 		executionMode: 'sequential',
 		execute: async (callId, params, signal) => {
 			throwIfAborted(signal);
+			// Asked before anything is awaited, while the call is still the agent's latest.
 			const host = deps.host(callId);
+			const started = Date.now();
+			const wall = () => ((Date.now() - started) / 1000).toFixed(1);
+			const [portable, source, discovery, declarations, out] = await Promise.all([
+				import('@earendil-works/pi-codemode/portable'),
+				import('@earendil-works/pi-codemode/source'),
+				import('@earendil-works/pi-codemode/discovery'),
+				import('@earendil-works/pi-codemode/declarations'),
+				import('./codemode-output'),
+			]);
+			// An options line that does not parse fails the call, as in Pi.
+			const { code, options } = source.parseCodemodeSource(params.code);
 			const calls: NestedToolCallRecord[] = [];
+			const details: ScriptDetails = { nestedCalls: calls };
 			const marks = new Set<string>();
+			const stopped = () => ({
+				content: [{ type: 'text' as const, text: 'Operation aborted' }],
+				details,
+				isError: true,
+			});
+
+			// The wait for a worker counts toward the script's deadline.
+			const deadline = options.timeoutMs ?? Number.POSITIVE_INFINITY;
+			const workers = deps.workers ?? WORKERS;
+			const waitMs = deps.workerWaitMs ?? WORKER_WAIT_MS;
+			const admission = await workers.reserve(signal, Math.min(deadline, waitMs));
+			if (admission === 'aborted') return stopped();
+			if (admission === 'timeout') {
+				const error =
+					deadline <= waitMs
+						? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
+						: `No codemode worker became free within ${waitMs / 1000} seconds. All ${workers.max} workers, shared by every conversation, are held by other scripts. Retry after they finish.`;
+				return {
+					content: [
+						{
+							type: 'text',
+							text: `Script failed\nWall time ${wall()} seconds\nOutput:\n`,
+						},
+						{
+							type: 'text',
+							text: `Script error:\n${error}\n\nThe script did not start.`,
+						},
+					],
+					details,
+					isError: true,
+				};
+			}
+			const waited = Date.now() - started;
+
+			const declared = (t: AgentTool) => ({
+				name: t.name,
+				description: t.description,
+				inputSchema: t.parameters as Record<string, unknown>,
+				outputSchema: (t.outputSchema ?? TEXT_OUTPUT_SCHEMA) as Record<string, unknown>,
+			});
+			// Built on the first lookup, so a script that looks nothing up does not pay for it.
+			let catalog: DiscoveryCatalog | undefined;
+			const catalogOf = (): DiscoveryCatalog => {
+				if (catalog) return catalog;
+				const namespaces = new Map<string, DiscoveryNamespace>();
+				const tools = host.tools.map((t) => {
+					const namespace = deps.namespaceOf?.(t.name);
+					if (namespace && !namespaces.has(namespace.name))
+						namespaces.set(namespace.name, namespace);
+					return { ...declared(t), namespace: namespace?.name };
+				});
+				catalog = { tools, namespaces: [...namespaces.values()] };
+				return catalog;
+			};
+
 			// One call at a time, as Pi runs a batch with a sequential tool in it: a script's
 			// Promise.all must not run two changes side by side.
 			let turn: Promise<unknown> = Promise.resolve();
-			const { RemoteCodemodeSandbox } = await import('@earendil-works/pi-codemode/portable');
 			const computeMs = deps.computeLimitMs ?? COMPUTE_LIMIT_MS;
 			const startMs = deps.startLimitMs ?? START_LIMIT_MS;
 			let limit: 'start' | 'compute' | undefined;
-			const thread = remoteOn(await deps.spawn(), { startMs, computeMs }, (reached) => {
-				limit = reached;
-			});
+			let thread: ReturnType<typeof remoteOn> | undefined;
 			let sandbox: { close(): Promise<void> } | undefined;
-			// From here on the worker is ended whatever happens.
+			let result: Awaited<
+				ReturnType<InstanceType<typeof portable.RemoteCodemodeSandbox>['execute']>
+			>;
+			// From here on the worker is ended, and its slot given back, whatever happens.
 			try {
+				thread = remoteOn(await deps.spawn(), { startMs, computeMs }, (reached) => {
+					limit = reached;
+				});
+				const running = thread;
 				// Stop ends the thread at once; the VM hears nothing while it computes.
-				signal?.addEventListener('abort', thread.end, { once: true });
-				const running = new RemoteCodemodeSandbox({
-					remote: () => thread.remote,
+				signal?.addEventListener('abort', running.end, { once: true });
+				const box = new portable.RemoteCodemodeSandbox({
+					remote: () => running.remote,
 					memoryLimitBytes: MEMORY_LIMIT_BYTES,
-					// A call may wait for the user's approval for as long as a direct call may.
-					timeoutMs: Infinity,
+					// Without a deadline a call may wait for the user's approval as long as a direct call may.
+					timeoutMs: Number.isFinite(deadline)
+						? Math.max(1, Math.round(deadline - waited))
+						: Number.POSITIVE_INFINITY,
 					tools: host.tools.map((t) => ({
 						name: t.name,
-						description: t.description,
+						// ALL_TOOLS carries each tool's declaration, as Pi's does.
+						description: declarations.renderToolSample(declared(t)),
 						execute: async (args, context) => {
 							if (calls.length >= MAX_CALLS)
 								throw new Error(`A script makes at most ${MAX_CALLS} tool calls.`);
@@ -259,6 +474,9 @@ export function createCodemodeTool(deps: {
 							const mark = deps.untrusted?.(t.name);
 							if (mark) marks.add(mark);
 							const result = turn.then(async () => {
+								// The script ended while this call waited its turn: it does not run.
+								if (context.signal.aborted)
+									throw new Error('The script ended before this call ran.');
 								const started = Date.now();
 								const outcome = await host.call(
 									record.id,
@@ -269,12 +487,18 @@ export function createCodemodeTool(deps: {
 								record.durationMs = Date.now() - started;
 								let text = outcome.result.content
 									.map((c) => (c.type === 'text' ? c.text : ''))
-									.join('');
+									.join('\n');
 								record.status = outcome.isError ? 'error' : 'ok';
-								if (outcome.isError) {
-									record.error = cutAt(text, 200);
-									throw new Error(text || `${t.name} failed`);
-								}
+								if (outcome.isError) record.error = cutAt(text, 200);
+								// A tool with an output schema resolves to its structured result, also
+								// to one that reports a failure (an MCP result with isError).
+								if (
+									t.outputSchema &&
+									outcome.result.structuredContent !== undefined
+								)
+									return outcome.result.structuredContent;
+								if (outcome.isError)
+									throw new Error(text || `Tool "${t.name}" failed`);
 								if (mark && text.startsWith(mark)) text = text.slice(mark.length);
 								return text;
 							});
@@ -282,51 +506,86 @@ export function createCodemodeTool(deps: {
 							return result;
 						},
 					})),
+					globals: discovery.DISCOVERY_GLOBALS.map((name) => ({
+						name,
+						spread: true,
+						execute: (args: unknown) =>
+							discovery.discover(catalogOf(), name, args as unknown[]),
+					})),
 				});
-				sandbox = running;
-				const result = await running.execute(params.code, { signal });
-				// Stopped: what the script had called stays with the result, for the session's record.
-				if (!result.ok && result.error.kind === 'aborted')
-					return {
-						content: [{ type: 'text', text: 'Operation aborted' }],
-						details: { nestedCalls: calls },
-						isError: true,
-					};
-				const out = result.output.flatMap((o) => (o.type === 'text' ? [o.text] : []));
-				if (limit === 'start')
-					out.push(
-						`Script not run: its sandbox did not start within ${startMs / 1000} s.`,
-					);
-				else if (limit === 'compute')
-					out.push(
-						`Script stopped: it computed for more than ${computeMs / 1000} s in all, the time it waited for its calls not counted. Do less in one script.`,
-					);
-				else if (!result.ok)
-					out.push(`Script failed: ${result.error.stack ?? result.error.message}`);
-				else if (result.value !== undefined)
-					out.push(
-						typeof result.value === 'string'
-							? result.value
-							: JSON.stringify(result.value),
-					);
-				return {
-					content: [
-						{
-							type: 'text',
-							text:
-								[...marks].join('') +
-								(out.join('\n') || 'The script gave no output.'),
-						},
-					],
-					// Kept with the result in the session, for the chat to list (not sent to the model).
-					details: { nestedCalls: calls },
-					isError: !result.ok,
-				};
+				sandbox = box;
+				result = await box.execute(code, { signal, store: host.store?.() ?? {} });
 			} finally {
-				signal?.removeEventListener('abort', thread.end);
-				thread.end();
+				if (thread) {
+					signal?.removeEventListener('abort', thread.end);
+					thread.end();
+				}
+				workers.release();
 				await sandbox?.close();
 			}
+			// Stopped: what the script had called stays with the result, for the session's record.
+			if (!result.ok && result.error.kind === 'aborted' && signal?.aborted) return stopped();
+
+			let failure: ScriptFailure | undefined = result.ok ? undefined : result.error;
+			if (limit === 'start')
+				failure = {
+					kind: 'sandbox',
+					message: `its sandbox did not start within ${startMs / 1000} s.`,
+				};
+			else if (limit === 'compute')
+				failure = {
+					kind: 'timeout',
+					message: `it computed for more than ${computeMs / 1000} s in all, not counting the time it waited for its calls. Do less in one script.`,
+				};
+			const output: ScriptItem[] = [...result.output];
+			if (result.ok) {
+				const { set, delete: deleted } = result.storeWrites;
+				if (Object.keys(set).length > 0 || deleted.length > 0)
+					details.store = { set, delete: deleted };
+				// A returned value is appended like text().
+				if (result.value !== undefined)
+					output.push({ type: 'text', text: out.valueText(result.value) });
+			}
+			const items = out.formatOutput(output);
+			if (failure)
+				items.push({
+					type: 'text',
+					text: `Script error:\n${out.formatError(
+						failure,
+						calls.map((c) => ({
+							name: c.name,
+							status: c.status === 'unfinished' ? 'cancelled' : c.status,
+						})),
+					)}`,
+				});
+			const prefix = [...marks].join('');
+			// The script's own budget, within what the controller lets one result take.
+			const room =
+				(deps.resultChars?.() ?? Number.POSITIVE_INFINITY) -
+				prefix.length -
+				RESULT_NOTES_CHARS;
+			const budget = Math.min(
+				(options.maxOutputTokens ?? out.DEFAULT_MAX_OUTPUT_TOKENS) * out.CHARS_PER_TOKEN,
+				Math.max(1000, room),
+			);
+			const truncated = await out.truncateOutput(
+				out.joinAdjacentText(items),
+				budget,
+				deps.save,
+			);
+			if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
+			const images: string[] = [];
+			const shown = out.joinAdjacentText(
+				await out.saveImages(truncated.items, deps.save, images),
+			);
+			if (images.length > 0) details.images = images;
+			const header = `${failure ? 'Script failed' : 'Script completed'}\nWall time ${wall()} seconds\nOutput:\n`;
+			return {
+				content: [{ type: 'text', text: prefix + header }, ...shown],
+				// Kept with the result in the session, for the chat to list (not sent to the model).
+				details,
+				...(failure ? { isError: true } : {}),
+			};
 		},
 	});
 }

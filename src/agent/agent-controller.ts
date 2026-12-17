@@ -28,7 +28,12 @@ import type {
 	SessionMetadata,
 } from '../session/session-types';
 import type { SecretStore } from '../storage/secret-store';
-import { CODEMODE_NAME, codemodeSection, type ScriptHost } from '../tools/codemode';
+import {
+	CODEMODE_NAME,
+	codemodeSection,
+	type ScriptHost,
+	withScriptOutputs,
+} from '../tools/codemode';
 import { loadImage, type ScratchReader } from '../tools/media';
 import { withFileMutationQueue } from '../tools/mutation-queue';
 import { isBinaryPath, isWritableHiddenPath } from '../tools/path-policy';
@@ -50,7 +55,9 @@ import {
 	RETRY_DELAY_MS,
 	resultImages,
 	resultNestedCalls,
+	resultStore,
 	rewriteProviderError,
+	scriptStore,
 	TurnRecovery,
 	textOf,
 	withErrorPrefix,
@@ -523,6 +530,11 @@ export class AgentController {
 		return this.deps.permissions.getExposedTools(this.deps.tools());
 	}
 
+	/** The tools as the model is offered them: with what a script's call of each resolves to. */
+	private modelTools(): Promise<AgentTool[]> {
+		return withScriptOutputs(this.exposedTools());
+	}
+
 	async systemPrompt(): Promise<string> {
 		const s = this.deps.settings();
 		const agentsMd = await this.deps.prompt.loadVaultAgentsMd(s.useVaultAgentsMd);
@@ -832,7 +844,7 @@ export class AgentController {
 			model,
 			excludeLastUser: opts.excludeLastUser,
 			systemPrompt: await this.systemPrompt(),
-			tools: this.exposedTools(),
+			tools: await this.modelTools(),
 			scratch: this.deps.scratch,
 		});
 		this.usage = prepared.usage;
@@ -906,7 +918,7 @@ export class AgentController {
 					events: this.events,
 					model,
 					systemPrompt: await this.systemPrompt(),
-					tools: this.exposedTools(),
+					tools: await this.modelTools(),
 					scratch: this.deps.scratch,
 				});
 				this.agent = createAgent(again.messages, again.tools);
@@ -963,7 +975,7 @@ export class AgentController {
 					streamFn ?? this.streamFn(),
 					{
 						systemPrompt: await this.systemPrompt(),
-						tools: this.exposedTools(),
+						tools: await this.modelTools(),
 						reasoning:
 							this.effectiveThinkingLevel === 'off'
 								? undefined
@@ -1159,8 +1171,7 @@ export class AgentController {
 		nested = this.deps.nestedAgentsMd,
 	) {
 		// Only Librarian writes the AGENTS.md tag; one inside a note or a page must not pass for it.
-		let text = neutralizeTags(textOf(content));
-		if (isError && !text.startsWith('Error:')) text = `Error: ${text}`;
+		let text = withErrorPrefix(neutralizeTags(textOf(content)), isError, name);
 		const max = this.deps.settings().toolResultMaxChars;
 		if (text.length > max) {
 			// The vault tools fit their own results; this is for the rest, such as MCP tools.
@@ -1364,6 +1375,7 @@ export class AgentController {
 		);
 		return {
 			tools,
+			store: () => scriptStore(sub ? sub.events() : this.events),
 			call: (id, name, args, signal) => {
 				made.push({ name, args });
 				const messages = agent.state.messages;
@@ -1415,7 +1427,7 @@ export class AgentController {
 		streamFn: StreamFn,
 		signal?: AbortSignal,
 	) {
-		const tools = this.exposedTools();
+		const tools = await this.modelTools();
 		const prompt = await this.systemPrompt();
 		let messages = current;
 		if (!signal?.aborted && this.deps.context.needsCompaction(this.events, model)) {
@@ -1505,11 +1517,12 @@ export class AgentController {
 						toolCallId: m.toolCallId,
 						name: m.toolName,
 						ok: !m.isError,
-						content: withErrorPrefix(textOf(m.content), m.isError),
+						content: withErrorPrefix(textOf(m.content), m.isError, m.toolName),
 						truncated: this.truncatedResults.delete(m.toolCallId),
 						...(typeof agentSession === 'string' ? { agentSession } : {}),
 						...resultImages(m),
 						...resultNestedCalls(m),
+						...resultStore(m),
 					});
 					const current = this.toolStatus.get(m.toolCallId);
 					if (

@@ -1102,8 +1102,19 @@ return 'copied';`;
 			{},
 			{ codemode: true, seed: { 'notes/AGENTS.md': 'Keep notes short.' } },
 		);
-	const result = async (h: Harness) =>
-		(await sessions(h)).find((e) => e.type === 'tool_result' && e.name === 'codemode')!;
+	/** The script's result as logged, what follows Pi's header as its content. */
+	const result = async (h: Harness) => {
+		const logged = (await sessions(h)).find(
+			(e) => e.type === 'tool_result' && e.name === 'codemode',
+		)! as SessionEvent & { content: string };
+		return {
+			...logged,
+			content: logged.content.replace(
+				/^(Error: )?Script (completed|failed)\nWall time \d+\.\d seconds\nOutput:\n/,
+				'',
+			),
+		};
+	};
 
 	it('a write asks first as a direct write does, and nothing is written before the answer', async () => {
 		const h = script(copy);
@@ -1159,7 +1170,12 @@ return 'copied';`;
 			ok: false,
 			nestedCalls: [{ status: 'ok' }, { status: 'error' }],
 		});
-		expect(said.content).toMatch(/Script failed: Error: The user rejected this tool call/);
+		expect(said.content).toMatch(/Script error:\nError: The user rejected this tool call/);
+		// Pi's header says it failed, to the model and in the log, without an `Error:` before it.
+		const logged = (await sessions(h)).find((e) => e.type === 'tool_result')!;
+		expect((logged as { content: string }).content).toMatch(/^Script failed\nWall time /);
+		const sent = h.requests[1]!.messages.find((m) => m.role === 'toolResult')!;
+		expect((sent.content as { text: string }[])[0]!.text).toMatch(/^Script failed\nWall time /);
 	});
 
 	it('a blocked tool is not there to call, and neither are codemode and its own kind', async () => {
@@ -1192,7 +1208,7 @@ return [refused, ALL_TOOLS.map((t) => t.name).sort()];`,
 		});
 		await h.controller.send('try');
 		expect(h.app.vault.text('notes/b.md')).toBeUndefined();
-		expect((await result(h)).content).toMatch(/Script failed: Error: Tool blocked by settings/);
+		expect((await result(h)).content).toMatch(/Script error:\nError: Tool blocked by settings/);
 	});
 
 	it('Stop ends a script that waits for an approval, and the write is not made', async () => {
@@ -1309,6 +1325,49 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 		await h.controller.send('go');
 		expect(asked).toEqual(['codemode']);
 		expect((await result(h)).content).toBe('1');
+	});
+
+	it('what one script stores the next one loads, and the log keeps the writes with the result', async () => {
+		const h = harness(
+			[
+				{
+					toolCalls: [
+						{
+							name: 'codemode',
+							args: { code: `store('n', 41); return 'stored';` },
+							id: 'cm1',
+						},
+						{ name: 'codemode', args: { code: `return load('n') + 1;` }, id: 'cm2' },
+					],
+				},
+				{ text: 'done' },
+			],
+			{ codemode: 'always_allow' },
+			{},
+			{ codemode: true },
+		);
+		await h.controller.send('go');
+		const results = (await sessions(h)).filter((e) => e.type === 'tool_result') as {
+			content: string;
+			store?: unknown;
+		}[];
+		expect(results.map((r) => r.store)).toEqual([{ set: { n: 41 }, delete: [] }, undefined]);
+		expect(results[1]!.content).toMatch(/\nOutput:\n42$/);
+	});
+
+	it('beside codemode, a tool a script gets other than text from says what the call resolves to', async () => {
+		const read = async (perms: Partial<Record<string, ToolPermission>>) => {
+			const h = harness([{ text: 'ok' }], perms, {}, { codemode: true });
+			await h.controller.send('hi');
+			const system = h.requests[0]!.messages[0] as {
+				toolsAdded: { name: string; description: string }[];
+			};
+			return system.toolsAdded.find((t) => t.name === 'read')!.description;
+		};
+		expect(await read({})).toMatch(
+			/\n\nCodemode: `tools\.read\(args\)` resolves to `string \| \{ data: string;/,
+		);
+		expect(await read({ codemode: 'blocked' })).not.toContain('Codemode:');
 	});
 });
 

@@ -774,9 +774,17 @@ describe('agent definitions (LIB-TEST-270)', () => {
 			}
 		});
 		await h.controller.send('go');
+		// What follows the header of each script's result.
 		const results = (run: string) =>
 			h.requests[run]![1]!.messages.flatMap((m) =>
-				m.role === 'toolResult' ? [(m.content as { text: string }[])[0]!.text] : [],
+				m.role === 'toolResult'
+					? [
+							(m.content as { text: string }[])[0]!.text.replace(
+								/^(Error: )?Script (completed|failed)\nWall time \d+\.\d seconds\nOutput:\n/,
+								'',
+							),
+						]
+					: [],
 			);
 		// An agent that only reads gets no scripts: a script is not a tool that only reads.
 		expect(declared(h.requests.look![0]!)).not.toContain('codemode');
@@ -788,11 +796,11 @@ describe('agent definitions (LIB-TEST-270)', () => {
 		expect(system('try')).toContain('<codemode>\n- codemode: Run JavaScript');
 		// One that may not ask is refused inside its script as it is outside one.
 		expect(results('try')[0]).toMatch(
-			/Script failed: Error: The quiet agent may not ask for approval/,
+			/Script error:\nError: The quiet agent may not ask for approval/,
 		);
 		// One with a tool list reaches no tool outside it through a script.
 		expect(results('peek')[0]).toBe('["read"]');
-		expect(results('peek')[1]).toMatch(/Script failed: TypeError/);
+		expect(results('peek')[1]).toMatch(/Script error:\nTypeError/);
 		expect(asked).toEqual([]);
 		expect(h.app.vault.text('notes/q.md')).toBeUndefined();
 	});

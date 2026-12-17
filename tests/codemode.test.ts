@@ -1,36 +1,72 @@
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AgentTool, AgentToolCallOutcome } from '@earendil-works/pi-agent-core';
+import { CODEMODE_DESCRIPTION } from '@earendil-works/pi-codemode/discovery';
 import { build } from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
 import { codemodeWorker } from '../scripts/codemode-worker-plugin.mjs';
-import { createCodemodeTool, type ScriptWorker } from '../src/tools/codemode';
+import { scriptStore } from '../src/agent/turn';
+import { createMcpResultSchema } from '../src/mcp/result-schema';
+import { replay } from '../src/session/session-manager';
+import type { SessionEvent } from '../src/session/session-types';
+import { BASH_OUTPUT_SCHEMA } from '../src/shell/shell-tool';
+import {
+	createCodemodeTool,
+	type ScriptWorker,
+	WorkerSlots,
+	withScriptOutputs,
+} from '../src/tools/codemode';
+import type { SaveScratch } from '../src/tools/codemode-output';
 import { spawnScriptWorker } from '../src/tools/codemode-spawn';
+import { createReadTool } from '../src/tools/registry';
+import { DEFAULT_SETTINGS } from '../src/types';
 import { browserPath, dumpDom } from './layout/browser';
 import { nodeScriptWorker } from './script-worker';
 
 type Call = { id: string; name: string; args: unknown; signal?: AbortSignal };
-type Answer = { text: string; isError?: boolean };
+type Answer = { text: string; isError?: boolean; structured?: unknown };
 
 /** The tool over tools that answer with what `answer` gives; every call is kept. */
 function script(
 	answer: (call: Call) => Promise<Answer> | Answer = (c) => ({ text: JSON.stringify(c.args) }),
 	names = ['read', 'write', 'srv__get-page'],
-	extra: { limit?: number; untrusted?: (name: string) => string | null } = {},
+	extra: {
+		limit?: number;
+		untrusted?: (name: string) => string | null;
+		tools?: AgentTool[];
+		store?: Record<string, unknown>;
+		save?: SaveScratch;
+		resultChars?: number;
+		workers?: WorkerSlots;
+		workerWaitMs?: number;
+	} = {},
 ) {
 	const made: Call[] = [];
 	const tool = createCodemodeTool({
 		spawn: nodeScriptWorker,
 		computeLimitMs: extra.limit,
 		untrusted: extra.untrusted,
+		namespaceOf: (name) =>
+			name.startsWith('srv__') ? { name: 'srv', aliases: ['Srv'] } : undefined,
+		save: extra.save,
+		resultChars: extra.resultChars === undefined ? undefined : () => extra.resultChars!,
+		workers: extra.workers,
+		workerWaitMs: extra.workerWaitMs,
 		host: () => ({
-			tools: names.map((name) => ({ name, description: `${name} tool` }) as AgentTool),
+			tools:
+				extra.tools ??
+				names.map((name) => ({ name, description: `${name} tool` }) as AgentTool),
+			...(extra.store ? { store: () => extra.store! } : {}),
 			call: async (id, name, args, signal) => {
 				const call = { id, name, args, signal };
 				made.push(call);
-				const { text, isError = false } = await answer(call);
+				const { text, isError = false, structured } = await answer(call);
 				return {
-					result: { content: [{ type: 'text', text }], details: undefined },
+					result: {
+						content: [{ type: 'text', text }],
+						details: undefined,
+						...(structured === undefined ? {} : { structuredContent: structured }),
+					},
 					isError,
 				} as AgentToolCallOutcome;
 			},
@@ -38,14 +74,44 @@ function script(
 	});
 	const run = async (code: string, signal?: AbortSignal) => {
 		const result = await tool.execute('c1', { code }, signal);
-		const content = result.content[0] as { text: string };
 		return {
-			text: content.text,
+			...outputOf(result.content),
 			isError: result.isError ?? false,
 			nested: (result.details as { nestedCalls: Record<string, unknown>[] }).nestedCalls,
+			details: result.details as Record<string, unknown>,
+			content: result.content,
 		};
 	};
 	return { run, made };
+}
+
+/** /tmp of a shell: what was saved, by path. */
+function scratch() {
+	const files = new Map<string, string | Uint8Array>();
+	const save: SaveScratch = async (prefix, extension, data) => {
+		const path = `/tmp/${prefix}-${files.size + 1}${extension}`;
+		files.set(path, data);
+		return path;
+	};
+	return { files, save };
+}
+
+/** A 1x1 PNG. */
+const PNG =
+	'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+const HEADER = /^([\s\S]*?)(Script completed|Script failed)\nWall time \d+\.\d seconds\nOutput:\n/;
+
+/**
+ * A result as the model reads it: `text` is what follows Pi's header (after the marks that go
+ * before it), `head` its first line, images as `[image <type>]`.
+ */
+function outputOf(content: readonly { type: string; text?: string; mimeType?: string }[]) {
+	const all = content.map((c) => (c.type === 'text' ? c.text : `[image ${c.mimeType}]`)).join('');
+	const header = HEADER.exec(all);
+	return header
+		? { text: header[1] + all.slice(header[0].length), head: header[2] }
+		: { text: all, head: undefined };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -123,7 +189,12 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			await tools['srv__get-page']({ id: 7 });
 			return { n: ALL_TOOLS.length };`,
 		);
-		expect(out).toMatchObject({ text: 'first\na.md\n{"n":3}', isError: false });
+		// Pi's layout: each text item numbered when there are more, console lines after them.
+		expect(out).toMatchObject({
+			text: '==> text 1/2 <==\nfirst\n==> text 2/2 <==\n{"n":3}\n<console_output>\na.md\n</console_output>',
+			head: 'Script completed',
+			isError: false,
+		});
 		expect(made.map((c) => [c.id, c.name, c.args])).toEqual([
 			['c1:1', 'read', { path: 'a.md' }],
 			['c1:2', 'srv__get-page', { id: 7 }],
@@ -132,30 +203,236 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			{ id: 'c1:1', name: 'read', arguments: { path: 'a.md' }, status: 'ok' },
 			{ id: 'c1:2', name: 'srv__get-page', arguments: { id: 7 }, status: 'ok' },
 		]);
-		expect((await run('1 + 1;')).text).toBe('The script gave no output.');
+		expect(await run('1 + 1;')).toMatchObject({ text: '', head: 'Script completed' });
 	});
 
-	it('has what the description promises: `_` for other characters, ALL_TOOLS, exit()', async () => {
+	it("says what Pi's description says, with the tools a script cannot call named", () => {
 		const description = createCodemodeTool({
 			host: () => ({ tools: [], call: async () => ({}) as AgentToolCallOutcome }),
 			spawn: nodeScriptWorker,
 		}).description;
-		// What scripts here do not have is not offered (PR 2 brings them).
-		for (const missing of ['api(', 'image(', 'store(', '@options']) {
-			expect(description).not.toContain(missing);
-		}
+		const pi = CODEMODE_DESCRIPTION.replace(
+			'the tools you are offered, and the tools and namespaces in the `codemode` section.',
+			'the tools you are offered except codemode and spawn_agent, with `_` for each character of a name that is not valid in an identifier.',
+		).replace(
+			'or text for tools without an output type,',
+			'or text for tools without an output type (`JSON.parse` it when it is JSON),',
+		);
+		expect(pi).not.toBe(CODEMODE_DESCRIPTION);
+		expect(description.startsWith(`${pi}\nNo network, files, timers or modules`)).toBe(true);
+	});
+
+	it("has Pi's globals: `_` for other characters, ALL_TOOLS with declarations, api(), exit()", async () => {
 		const { run } = script();
 		const out = await run(
 			`text(await tools.srv__get_page({ id: 1 }));
-			text(JSON.stringify(ALL_TOOLS[2]));
+			text(ALL_TOOLS[2].name + ' ' + ALL_TOOLS[2].description.includes('declare const tools: { srv__get_page('));
+			text(await api('Srv'));
 			try { await tools.nothing({}); } catch (e) { text(e.name); }
 			exit();
 			text('never');`,
 		);
 		expect(out).toMatchObject({
-			text: '{"id":1}\n{"name":"srv__get_page","description":"srv__get-page tool"}\nTypeError',
+			text: [
+				'==> text 1/4 <==',
+				'{"id":1}',
+				'==> text 2/4 <==',
+				'srv__get_page true',
+				'==> text 3/4 <==',
+				'// srv',
+				'// srv__get-page tool',
+				'tools.srv__get_page(args: unknown): Promise<string>;',
+				'==> text 4/4 <==',
+				'TypeError',
+			].join('\n'),
+			head: 'Script completed',
 			isError: false,
 		});
+	});
+
+	it('a tool with an output schema resolves to its structured result, also one that reports a failure', async () => {
+		const tools = [
+			{ name: 'bash', description: 'bash tool', outputSchema: BASH_OUTPUT_SCHEMA },
+			{ name: 'read', description: 'read tool' },
+		] as AgentTool[];
+		const { run } = script(
+			(c) =>
+				c.name === 'bash'
+					? {
+							text: 'Exit code: 1\nno',
+							isError: true,
+							structured: { output: 'no', exit_code: 1 },
+						}
+					: { text: 'plain' },
+			[],
+			{ tools },
+		);
+		const out = await run(
+			`const r = await tools.bash({ command: 'x' }); return [r.exit_code, r.output, await tools.read({})];`,
+		);
+		expect(out).toMatchObject({ text: '[1,"no","plain"]', isError: false });
+		expect(out.nested).toMatchObject([
+			{ name: 'bash', status: 'error' },
+			{ name: 'read', status: 'ok' },
+		]);
+	});
+
+	it('image() shows a picture, saved once under /tmp with its path before it', async () => {
+		const { files, save } = scratch();
+		const { run } = script(undefined, undefined, { save });
+		const out = await run(
+			`image('data:image/png;base64,${PNG}');
+			image({ type: 'image', data: '${PNG}', mimeType: 'image/png' });
+			return 'ok';`,
+		);
+		const label = `[Image saved to /tmp/codemode-1.png (image/png, ${atob(PNG).length}B)]`;
+		expect(out.text).toBe(`${label}[image image/png]${label}[image image/png]ok`);
+		expect(out.details.images).toEqual(['/tmp/codemode-1.png']);
+		expect([...files.keys()]).toEqual(['/tmp/codemode-1.png']);
+		expect(files.get('/tmp/codemode-1.png')).toEqual(
+			Uint8Array.from(atob(PNG), (c) => c.charCodeAt(0)),
+		);
+	});
+
+	it('store() keeps values for later scripts, and only a script that ends well records its writes', async () => {
+		const { run } = script(undefined, undefined, { store: { a: 1, gone: 'x' } });
+		const out = await run(
+			`store('b', load('a') + 1); store('gone', undefined); return [load('gone'), load('b')];`,
+		);
+		expect(out).toMatchObject({ text: '[null,2]', isError: false });
+		expect(out.details.store).toEqual({ set: { b: 2 }, delete: ['gone'] });
+		const failed = await run(`store('c', 1); throw new Error('no');`);
+		expect(failed.isError).toBe(true);
+		expect(failed.details).not.toHaveProperty('store');
+	});
+
+	it("load() reads the writes on the conversation's path, not the ones a rewind took back", () => {
+		const t = '2026-01-01T00:00:00.000Z';
+		const result = (store: {
+			set: Record<string, unknown>;
+			delete: string[];
+		}): SessionEvent => ({
+			t,
+			type: 'tool_result',
+			toolCallId: 'x',
+			name: 'codemode',
+			ok: true,
+			content: '',
+			truncated: false,
+			store,
+		});
+		const events: SessionEvent[] = [
+			{ t, type: 'user', content: 'go' },
+			result({ set: { a: 1, b: 1 }, delete: [] }),
+			{ t, type: 'user', content: 'more' },
+			result({ set: { a: 2 }, delete: ['b'] }),
+			{ t, type: 'rewind', toEventIndex: 2 },
+			result({ set: { c: 3 }, delete: [] }),
+		];
+		expect(scriptStore(replay(events))).toEqual({ a: 1, b: 1, c: 3 });
+		expect(scriptStore(replay(events.slice(0, 4)))).toEqual({ a: 2 });
+	});
+
+	it('the options line sets the output budget and a deadline; output past the budget is saved for read', async () => {
+		const { files, save } = scratch();
+		const { run } = script(slow(2000), undefined, { save, resultChars: 2000 });
+		const long = await run(`// @options: {"max_output_tokens": 100}
+			text('a'.repeat(1000) + 'END');`);
+		expect(long.isError).toBe(false);
+		expect(long.text).toMatch(
+			/^Warning: truncated output \(original token count: 251\)\nTotal output lines: 1\n\na{200}…151 tokens truncated…a{197}END\n\n\[Full output: \/tmp\/codemode-1\.txt \(read with offset\/limit\)\]$/,
+		);
+		expect(files.get('/tmp/codemode-1.txt')).toBe(`${'a'.repeat(1000)}END`);
+		expect(long.details.fullOutputPath).toBe('/tmp/codemode-1.txt');
+		// Without the option the budget is Pi's, within what one result may take here.
+		const capped = await run(`text('b'.repeat(5000));`);
+		expect(capped.text).toMatch(/^Warning: truncated output/);
+		expect(capped.text.length).toBeLessThan(2000);
+		const late = await run(`// @options: {"timeout_ms": 300}
+			await tools.read({}); return 'never';`);
+		expect(late).toMatchObject({ head: 'Script failed', isError: true });
+		expect(late.text).toMatch(/^Script error:\nScript timed out: /);
+		await expect(run(`// @options: {"nope": 1}\nreturn 1;`)).rejects.toThrow(
+			/@options only supports/,
+		);
+	});
+
+	it('a script waits for a free worker, and fails without running when none frees up in time', async () => {
+		const workers = new WorkerSlots(1);
+		let free = () => {};
+		const held = new Promise<Answer>((resolve) => {
+			free = () => resolve({ text: 'x' });
+		});
+		const first = script(() => held, ['read'], { workers }).run(
+			`await tools.read({}); return 'first';`,
+		);
+		await sleep(300);
+		const refused = await script(undefined, ['read'], { workers, workerWaitMs: 100 }).run(
+			'return 1;',
+		);
+		expect(refused).toMatchObject({ head: 'Script failed', isError: true });
+		expect(refused.text).toBe(
+			'Script error:\nNo codemode worker became free within 0.1 seconds. All 1 workers, shared by every conversation, are held by other scripts. Retry after they finish.\n\nThe script did not start.',
+		);
+		const waiting = script(undefined, ['read'], { workers }).run(`return 'second';`);
+		free();
+		expect((await first).text).toBe('first');
+		expect((await waiting).text).toBe('second');
+	});
+
+	it('the calls a script left behind end with it, and a promise that can never settle fails at once', async () => {
+		const { run, made } = script(
+			(c) =>
+				new Promise((_resolve, reject) => {
+					c.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+				}),
+		);
+		const out = await run(`tools.write({ n: 1 }); tools.write({ n: 2 }); return 'done';`);
+		expect(out).toMatchObject({ text: 'done', isError: false });
+		expect(made.map((c) => c.args)).toEqual([{ n: 1 }]);
+		expect(made[0]!.signal?.aborted).toBe(true);
+		expect(out.nested).toMatchObject([{ status: 'unfinished' }, { status: 'unfinished' }]);
+		const { took, out: stuck } = await timed(() =>
+			run(`await new Promise(() => {}); return 1;`),
+		);
+		expect(stuck.isError).toBe(true);
+		expect(stuck.text).toMatch(/can never settle/);
+		expect(took).toBeLessThan(3000);
+	});
+
+	it('the model is told what a script call resolves to, beside codemode only', async () => {
+		const codemode = { name: 'codemode', description: 'scripts' } as AgentTool;
+		const read = createReadTool({ app: {} as never, settings: () => DEFAULT_SETTINGS });
+		const tools = [
+			{ name: 'bash', description: 'Run.', outputSchema: BASH_OUTPUT_SCHEMA },
+			read,
+			{
+				name: 'srv__find',
+				description: '[Srv] Find.',
+				outputSchema: createMcpResultSchema(),
+			},
+			{
+				name: 'srv__list',
+				description: '[Srv] List.',
+				outputSchema: createMcpResultSchema({
+					type: 'object',
+					properties: { results: { type: 'array' } },
+					required: ['results'],
+				}),
+			},
+			{ name: 'ls', description: 'List.' },
+		] as AgentTool[];
+		expect(await withScriptOutputs(tools)).toBe(tools);
+		const offered = await withScriptOutputs([...tools, codemode]);
+		expect(offered.map((t) => t.description.split('\n\n').slice(1).join('\n\n'))).toEqual([
+			'Codemode: `tools.bash(args)` resolves to `{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`.',
+			'Codemode: `tools.read(args)` resolves to `string | { data: string; mimeType: string; note: string; type: "image"; }`.',
+			'Codemode: `tools.srv__find(args)` resolves to `{ content, structuredContent?, isError? }`.',
+			'Codemode: `tools.srv__list(args)` resolves to `{ content, structuredContent?: { results }, isError? }`.',
+			'',
+			'',
+		]);
+		expect(offered[4]).toBe(tools[4]);
 	});
 
 	it('a failed call throws in the script, and a script that does not catch it fails', async () => {
@@ -163,7 +440,10 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 		const caught = await script(refuse).run(
 			`try { await tools.write({ path: 'a.md', content: 'x'.repeat(5000) }); } catch (e) { return 'caught: ' + e.message; }`,
 		);
-		expect(caught).toMatchObject({ text: 'caught: Tool blocked by settings', isError: false });
+		expect(caught).toMatchObject({
+			text: 'caught: Tool blocked by settings',
+			isError: false,
+		});
 		// Arguments too long to keep are counted instead.
 		expect(caught.nested).toEqual([
 			expect.objectContaining({
@@ -177,11 +457,15 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 		const thrown = await script(refuse).run(
 			`await tools.write({ path: 'a.md' }); return 'never';`,
 		);
-		expect(thrown.isError).toBe(true);
-		expect(thrown.text).toMatch(/^Script failed: Error: Tool blocked by settings/);
+		expect(thrown).toMatchObject({ head: 'Script failed', isError: true });
+		expect(thrown.text).toMatch(/^Script error:\nError: Tool blocked by settings\n/);
+		expect(thrown.text).toMatch(
+			/\n\nTool calls made before the failure \(they are not undone\): write \(error\)$/,
+		);
 		const broken = await script().run('return (;');
 		expect(broken.isError).toBe(true);
-		expect(broken.text).toMatch(/^Script failed: SyntaxError/);
+		expect(broken.text).toMatch(/^Script error:\nSyntaxError/);
+		expect(broken.text).toMatch(/\n\nNo tool calls were made\.$/);
 	});
 
 	it('a script that computes too long is ended by the clock, and this thread goes on meanwhile', async () => {
@@ -199,7 +483,9 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			});
 			const { out, took, stalled } = await timed(() => run(code));
 			expect(out.isError, code).toBe(true);
-			expect(out.text, code).toMatch(/^Script stopped: it computed for more than 1 s in all/);
+			expect(out.text, code).toMatch(
+				/Script error:\nScript timed out: it computed for more than 1 s in all/,
+			);
 			// The limit, and a worker to start and QuickJS to compile before it.
 			expect(took, code).toBeLessThan(5000);
 			expect(stalled, code).toBeLessThan(500);
@@ -213,7 +499,7 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			limit: 300,
 		});
 		const out = await run(`await tools.read({}); await tools.read({}); return 'done';`);
-		expect(out).toMatchObject({ text: 'done', isError: false });
+		expect(out).toMatchObject({ text: 'done', head: 'Script completed', isError: false });
 	});
 
 	it('computing beside a call that is out is counted too', async () => {
@@ -233,7 +519,10 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			run(`const fast = tools.read({}); tools.write({}); await fast; for (;;) {}`),
 		);
 		expect(out.isError).toBe(true);
-		expect(out.text).toMatch(/^Script stopped: it computed for more than 0.5 s in all/);
+		expect(out.text).toMatch(
+			/^Script error:\nScript timed out: it computed for more than 0.5 s in all/,
+		);
+		expect(out.text).toMatch(/read \(ok\), write \(cancelled\)$/);
 		expect(took).toBeLessThan(4000);
 		expect(made.map((c) => c.name)).toEqual(['read', 'write']);
 		expect(out.nested).toMatchObject([
@@ -264,8 +553,8 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 		});
 		const { out, took } = await timed(() => tool.execute('c1', { code: 'return 1;' }));
 		expect(out.isError).toBe(true);
-		expect((out.content[0] as { text: string }).text).toBe(
-			'Script not run: its sandbox did not start within 0.2 s.',
+		expect(outputOf(out.content).text).toBe(
+			'Script error:\nScript sandbox failed: its sandbox did not start within 0.2 s.\n\nNo tool calls were made.',
 		);
 		expect(took).toBeLessThan(2000);
 		expect(terminate).toHaveBeenCalled();
@@ -341,6 +630,7 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			return a.body + b.body;`,
 		);
 		expect(out.text).toBe(`${mark}pagepage`);
+		expect(out.head).toBe('Script completed');
 		expect((await run(`return JSON.parse(await tools.read({})).body;`)).text).toBe('page');
 	});
 
@@ -398,13 +688,13 @@ describe.skipIf(!browserPath && !process.env.CI)('codemode from the bundle', () 
 				}),
 			});
 			const run = (code) => tool.execute('c', { code }).then(
-				(r) => r.content[0].text,
+				(r) => r.content.map((c) => c.text).join(''),
 				(e) => 'failed: ' + e,
 			);
 			(async () => {
 				const first = await run('return [typeof process, typeof window, typeof self, JSON.parse(await tools.echo({ n: 2 })).n];');
 				const second = await run("const big = 'a,'.repeat(50000); let n = 0; for (;;) n += big.split(',').length;");
-				new Image().src = REPORT + encodeURIComponent([typeof process, typeof window, first, second.slice(0, 14)].join(' '));
+				new Image().src = REPORT + encodeURIComponent([typeof process, typeof window, first.replace(/Wall time [\\d.]+/, 'Wall time 0.0'), second.slice(0, 15)].join(' '));
 			})();`;
 		const built = await build({
 			stdin: { contents: entry, resolveDir: process.cwd(), loader: 'ts' },
@@ -445,7 +735,7 @@ describe.skipIf(!browserPath && !process.env.CI)('codemode from the bundle', () 
 		}
 		// The page has a window and the script inside it has not.
 		expect(said).toBe(
-			'undefined object ["undefined","undefined","undefined",2] Script stopped',
+			'undefined object Script completed\nWall time 0.0 seconds\nOutput:\n["undefined","undefined","undefined",2] Script failed\nW',
 		);
 	}, 90_000);
 });
