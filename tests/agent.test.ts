@@ -21,7 +21,7 @@ import { SessionManager } from '../src/session/session-manager';
 import type { SessionEvent } from '../src/session/session-types';
 import { createShellTool, ShellSession } from '../src/shell/shell-tool';
 import { SecretStore } from '../src/storage/secret-store';
-import { createCodemodeTool } from '../src/tools/codemode';
+import { createCodemodeTool, type PendingNamespace } from '../src/tools/codemode';
 import { createVaultTools } from '../src/tools/registry';
 import { ToolRegistry } from '../src/tools/tool-registry';
 import {
@@ -29,6 +29,7 @@ import {
 	mergeSettings,
 	newModel,
 	newProvider,
+	type ToolExposure,
 	type ToolPermission,
 } from '../src/types';
 import { FakeApp } from './fake-app';
@@ -57,22 +58,52 @@ function harness(
 		codemode?: boolean;
 		/** With codemode: tools that wait for tool_search. */
 		deferred?: string[];
+		/** With codemode: each tool's exposure, where not `deferred` above or `direct`. */
+		exposure?: Record<string, ToolExposure>;
+		/** With codemode: tools beside the vault's, such as an MCP server's (`srv__…` under `srv`). */
+		more?: () => AgentTool[];
+		/** With codemode: servers still connecting. */
+		pending?: () => PendingNamespace[];
 		seed?: Record<string, string>;
 		title?: string;
 		toolsReady?: () => Promise<void>;
 	} = {},
 ): Harness {
+	const exposureOf = (name: string): ToolExposure =>
+		opts.exposure?.[name] ?? (opts.deferred?.includes(name) ? 'deferred' : 'direct');
 	const app = new FakeApp();
 	app.vault.seed('AGENTS.md', 'Answer in Korean.');
 	app.vault.seed('notes/a.md', 'alpha\nbeta');
 	for (const [path, text] of Object.entries(opts.seed ?? {})) app.vault.seed(path, text);
 	let shellCalls = 0;
 	let shell: ShellSession | undefined;
-	let registered: AgentTool[] = [];
+	const vaultTools = () =>
+		createVaultTools({
+			app: app as unknown as App,
+			settings: () => settings,
+			mutation: {
+				before: (id, p) => controller.beforeMutation(id, p),
+				after: (id, p) => controller.afterMutation(id, p),
+			},
+		});
+	// Built fresh on every call, as the plugin's: the system prompt may ask before the tools do.
+	const registered = (): AgentTool[] =>
+		opts.codemode
+			? [
+					...vaultTools(),
+					...(opts.more?.() ?? []),
+					createCodemodeTool({
+						host: (id) => controller.scriptHost(id),
+						spawn: nodeScriptWorker,
+						namespaceOf: (name) =>
+							name.includes('__') ? { name: name.split('__')[0]! } : undefined,
+					}),
+				]
+			: [];
 	const registry = new ToolRegistry({
-		registered: () => registered,
+		registered,
 		sourceOf: () => 'vault',
-		deferred: (t) => !!opts.deferred?.includes(t.name),
+		exposure: (t) => exposureOf(t.name),
 	});
 	const settings = mergeSettings({
 		providers: [
@@ -115,24 +146,8 @@ function harness(
 		prompt: new PromptManager(app as unknown as App),
 		secrets: new SecretStore(app as unknown as App),
 		tools: () => {
-			const vault = createVaultTools({
-				app: app as unknown as App,
-				settings: () => settings,
-				mutation: {
-					before: (id, p) => controller.beforeMutation(id, p),
-					after: (id, p) => controller.afterMutation(id, p),
-				},
-			});
-			if (opts.codemode) {
-				registered = [
-					...vault,
-					createCodemodeTool({
-						host: (id) => controller.scriptHost(id),
-						spawn: nodeScriptWorker,
-					}),
-				];
-				return registry.visible();
-			}
+			if (opts.codemode) return registry.visible();
+			const vault = vaultTools();
 			if (!opts.script) return vault;
 			// One shell for the whole harness, as the plugin does, so /tmp lasts between calls.
 			shell ??= new ShellSession({
@@ -155,6 +170,17 @@ function harness(
 			return [...vault, createShellTool(shell)];
 		},
 		toolsReady: opts.toolsReady,
+		...(opts.codemode
+			? {
+					registeredTools: () => registry.entries().map((e) => e.tool),
+					codemode: {
+						exposureOf,
+						namespaceOf: (name: string) =>
+							name.includes('__') ? { name: name.split('__')[0]! } : undefined,
+						pending: () => opts.pending?.() ?? [],
+					},
+				}
+			: {}),
 		skillCatalog: () => '',
 		nestedAgentsMd: new NestedAgentsMd({
 			vault: async (folder) => app.vault.text(`${folder}/AGENTS.md`) ?? null,
@@ -187,6 +213,21 @@ function harness(
 
 async function sessionEvents(h: Harness) {
 	return sessions(h);
+}
+
+/** The tools a request declares: those of its system messages, added and removed in order. */
+function toolNames(request: { messages: readonly unknown[] }): string[] {
+	const names = new Set<string>();
+	for (const m of request.messages as {
+		role?: string;
+		toolsAdded?: { name: string }[];
+		toolsRemoved?: ({ name: string } | string)[];
+	}[]) {
+		if (m.role !== 'system') continue;
+		for (const t of m.toolsAdded ?? []) names.add(t.name);
+		for (const t of m.toolsRemoved ?? []) names.delete(typeof t === 'string' ? t : t.name);
+	}
+	return [...names];
 }
 
 /** The text of the last message in a request, as the model reads it. */
@@ -1281,7 +1322,7 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 		expect(await result(h)).toMatchObject({ ok: true, content: 'written' });
 	});
 
-	it("the <codemode> section follows a Custom system prompt, with Pi's lines, while the tool is listed", async () => {
+	it("the <codemode> section follows a Custom system prompt, with Pi's lines, while codemode is not Blocked", async () => {
 		const system = async (
 			perms: Partial<Record<string, ToolPermission>>,
 			deferred: string[] = [],
@@ -1304,8 +1345,134 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 </codemode>`),
 		).toBe(true);
 		expect(await system({ codemode: 'blocked' })).not.toContain('\n<codemode>\n');
-		// Deferred and not found yet: the model has no codemode to use.
-		expect(await system({}, ['codemode'])).not.toContain('\n<codemode>\n');
+		// Deferred: the section is there before tool_search finds it, as in the session after.
+		expect(await system({}, ['codemode'])).toContain('\n<codemode>\n');
+	});
+
+	it('the <codemode> section is there while codemode waits for tool_search, and stays as it was once found', async () => {
+		const h = harness(
+			[
+				{
+					toolCalls: [
+						{ name: 'tool_search', args: { query: 'run javascript script' }, id: 'ts' },
+					],
+				},
+				{ text: 'ok' },
+			],
+			{ tool_search: 'always_allow' },
+			{},
+			{ codemode: true, deferred: ['codemode'] },
+		);
+		await h.controller.send('hi');
+		const prompts = h.requests.map((r) => (r.messages[0] as { content: string }).content);
+		expect(prompts[0]).toContain('\n<codemode>\n- codemode: Run JavaScript');
+		expect(toolNames(h.requests[0]!)).not.toContain('codemode');
+		expect(toolNames(h.requests[1]!)).toContain('codemode');
+		// The prompt the cache holds is not rewritten when tool_search finds codemode.
+		expect(prompts[1]).toBe(prompts[0]);
+	});
+
+	it("keeps a codemode tool out of the model's list, lists its server in the section, and lets a script call it", async () => {
+		const get = {
+			name: 'srv__get',
+			label: 'Get',
+			description: 'Get a page of the server.',
+			parameters: { type: 'object', properties: { id: { type: 'number' } } },
+			execute: async (_id: string, args: { id: number }) => ({
+				content: [{ type: 'text', text: `page ${args.id}` }],
+				details: undefined,
+			}),
+		} as unknown as AgentTool;
+		const h = harness(
+			[
+				{
+					toolCalls: [
+						{
+							name: 'codemode',
+							args: { code: `return await tools.srv__get({ id: 7 });` },
+							id: 'cm',
+						},
+					],
+				},
+				{ text: 'done' },
+			],
+			{ codemode: 'always_allow', srv__get: 'always_allow' },
+			{},
+			{ codemode: true, exposure: { srv__get: 'codemode' }, more: () => [get] },
+		);
+		await h.controller.send('get page 7');
+		const system = (h.requests[0]!.messages[0] as { content: string }).content;
+		expect(toolNames(h.requests[0]!)).not.toContain('srv__get');
+		// Pi's section: with no budget for declarations, the namespace alone.
+		expect(system).toContain(
+			'\nNamespaces of tools scripts can call; a namespace is not a tool, api("<namespace>") shows its tools:\n- srv\n</codemode>',
+		);
+		const logged = (await sessions(h)).find(
+			(e) => e.type === 'tool_result' && e.name === 'codemode',
+		) as SessionEvent & { content: string };
+		expect(logged.content).toMatch(/Output:\npage 7$/);
+	});
+
+	it('with a budget the section declares the codemode tools; with mode only it declares the direct ones instead of the request', async () => {
+		const get = {
+			name: 'srv__get',
+			label: 'Get',
+			description: 'Get a page of the server.',
+			parameters: { type: 'object', properties: {} },
+		} as unknown as AgentTool;
+		const prompt = async (codemode: object, exposure: Record<string, ToolExposure> = {}) => {
+			const h = harness(
+				[{ text: 'ok' }],
+				{},
+				{ codemode },
+				{
+					codemode: true,
+					exposure: { srv__get: 'codemode', ...exposure },
+					more: () => [get],
+				},
+			);
+			await h.controller.send('hi');
+			return {
+				system: (h.requests[0]!.messages[0] as { content: string }).content,
+				tools: toolNames(h.requests[0]!),
+			};
+		};
+		const budgeted = await prompt({ mode: 'on', inlineBudget: 100_000 }, { ls: 'codemode' });
+		expect(budgeted.system).toContain('\n### `ls`\n');
+		expect(budgeted.tools).not.toContain('ls');
+		// An MCP server's tools are its namespace's, as Pi registers them: api() shows them.
+		expect(budgeted.system).not.toContain('srv__get');
+		expect(budgeted.system).toContain('\n- srv\n');
+		const named = await prompt({ mode: 'on', inlineBudget: 0 }, { ls: 'codemode' });
+		expect(named.system).toContain('\nTools scripts can call: ls\n');
+		expect(named.system).not.toContain('### `ls`');
+		const only = await prompt({ mode: 'only', inlineBudget: 0 });
+		// The model reaches the vault tools through scripts; codemode stays declared.
+		expect(only.tools).toEqual(expect.arrayContaining(['codemode']));
+		expect(only.tools).not.toEqual(expect.arrayContaining(['read']));
+		expect(only.system).toContain('\n### `read`\n');
+		// Deferred, codemode is not what the model has to start with: mode only waits for it.
+		const waiting = await prompt({ mode: 'only', inlineBudget: 0 }, { codemode: 'deferred' });
+		expect(waiting.tools).toEqual(expect.arrayContaining(['read']));
+	});
+
+	it('lists a server still connecting as connecting in the section', async () => {
+		const h = harness(
+			[{ text: 'ok' }],
+			{},
+			{},
+			{
+				codemode: true,
+				pending: () => [
+					{ namespace: { name: 'late' }, ready: () => new Promise(() => {}) },
+				],
+			},
+		);
+		await h.controller.send('hi');
+		const system = (h.requests[0]!.messages[0] as { content: string }).content;
+		expect(system).toContain(
+			'\n- late (connecting: its tools are not listed yet; a call to one by name waits for it)\n',
+		);
 	});
 
 	it('the default system prompt and the bash tool leave batching and filtering to codemode', () => {

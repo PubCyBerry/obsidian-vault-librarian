@@ -40,6 +40,7 @@ import {
 	RESPONSES_API,
 	THINKING_LEVELS,
 	type ThinkingLevel,
+	type ToolExposure,
 } from '../types';
 import { modalButtons } from '../ui/session-list';
 
@@ -171,6 +172,20 @@ export class McpServerEditorModal extends Modal {
 		// The rows a choice shows belong after that choice.
 		el.append(key.settingEl, clientId.settingEl, clientSecret.settingEl);
 		showFor(this.draft.auth);
+		new Setting(el)
+			.setName('Tool exposure')
+			.setDesc(
+				"How the model reaches the server's tools: called from codemode scripts, declared once tool_search finds them, or declared upfront. A tool given its own exposure keeps it.",
+			)
+			.addDropdown((d) =>
+				d
+					.addOptions({ codemode: 'Codemode', deferred: 'Deferred', direct: 'Direct' })
+					.setValue(this.draft.exposure ?? 'codemode')
+					.onChange((v) => {
+						// Codemode is the default, which is not stored.
+						this.draft.exposure = v === 'codemode' ? undefined : (v as ToolExposure);
+					}),
+			);
 		const buttons = modalButtons(el, () => this.close());
 		buttons
 			.createEl('button', { cls: 'mod-cta', text: 'Save' })

@@ -45,13 +45,12 @@ const MAX_CALLS = 1000;
 const RECORDED_ARGS_MAX = 2000;
 
 /**
- * Pi's `CODEMODE_DESCRIPTION` (pi-codemode 1.10.0, MIT), with the tools a script cannot call named
- * and the `JSON.parse` hint for the tools here that return JSON as text. Pi points to its
- * docs/codemode.md for the rest, which the model here cannot read, so the last line says what it
- * needs of it. The `codemode` section lists no tools here (see codemodeSection), so the first line
- * does not send the model to it.
+ * Pi's `CODEMODE_DESCRIPTION` (pi-codemode 1.10.0, MIT), with the tools a script cannot call named,
+ * how a name with a `-` is written, and the `JSON.parse` hint for the tools here that return JSON
+ * as text. Pi points to its docs/codemode.md for the rest, which the model here cannot read, so
+ * the last line says what it needs of it.
  */
-const DESCRIPTION = `Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are \`await tools.<name>(args)\`: the tools you are offered except ${CODEMODE_NAME} and spawn_agent, with \`_\` for each character of a name that is not valid in an identifier. Calls resolve to JSON values, or text for tools without an output type (\`JSON.parse\` it when it is JSON), and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script.
+const DESCRIPTION = `Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are \`await tools.<name>(args)\`: the tools you are offered except ${CODEMODE_NAME} and spawn_agent, and the tools and namespaces in the \`codemode\` section, with \`_\` for each character of a name that is not valid in an identifier. Calls resolve to JSON values, or text for tools without an output type (\`JSON.parse\` it when it is JSON), and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script.
 Before first use, \`return await api(...)\` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or \`{ query: "what you want to do", namespace? }\` to search. Ask for everything you need in one call; "…" marks text cut short.
 Also: \`console.log()\`, \`image(dataUrlOrImageBlock)\`, \`exit()\`, \`store(key, value)\`/\`load(key)\` across calls, an optional first line \`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}\`.
 No network, files, timers or modules: a script reaches the outside world only through tools. Each call is allowed, asked about or blocked as a direct call is, and calls made before a failure are not undone. A script makes at most ${MAX_CALLS} calls and computes for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time it waits for its calls. Output past the tool result limit is cut to its start and end, and the whole of it is saved under /tmp for read.`;
@@ -68,25 +67,38 @@ export const CODEMODE_PROMPT = {
 	],
 } as const;
 
-/**
- * The body of the `<codemode>` section of an agent's system prompt, which follows the Custom
- * system prompt, or an agent's own, whatever it says; empty when `codemode` is not among `tools`,
- * the agent's tool list (blocked, or deferred and not found yet). Pi puts the snippet with the
- * other tools and the guideline with the rules of its default prompt, and lists in this section
- * the tools scripts can call that the model is not offered; every tool a script can call here is
- * one the model is offered.
- */
-export function codemodeSection(tools: readonly { name: string }[]): string {
-	if (!tools.some((t) => t.name === CODEMODE_NAME)) return '';
-	return [
-		`- ${CODEMODE_NAME}: ${CODEMODE_PROMPT.snippet}`,
-		...CODEMODE_PROMPT.guidelines.map((g) => `- ${g}`),
-	].join('\n');
+/** What a tool is to a script and to the codemode section: Pi's `toCodemodeDeclaration`. */
+export function scriptDeclaration(t: AgentTool) {
+	return {
+		name: t.name,
+		description: t.description,
+		inputSchema: t.parameters as Record<string, unknown>,
+		outputSchema: (t.outputSchema ?? TEXT_OUTPUT_SCHEMA) as Record<string, unknown>,
+	};
+}
+
+/** How long a call, or a lookup, waits for the tools of a namespace that is connecting (Pi). */
+const PENDING_WAIT_MS = 60_000;
+/** Tools of its namespace a missing tool's error lists (Pi). */
+const MISSING_TOOL_LIST = 10;
+
+/** An MCP server still connecting, whose tools a script may call before they are there. */
+export interface PendingNamespace {
+	namespace: DiscoveryNamespace;
+	/** Resolves once its tools are there; rejects with why they will not come. */
+	ready(signal: AbortSignal): Promise<void>;
 }
 
 export interface ScriptHost {
-	/** The tools a script may call: the other tools of the agent that runs it. */
+	/**
+	 * The tools a script may call: the other tools of the agent that runs it, declared to the
+	 * model or not.
+	 */
 	tools: readonly AgentTool[];
+	/** The tools as they are now, with those of a server that connected since the script began. */
+	current?(): readonly AgentTool[];
+	/** Servers connecting when the script began: a call of one of their tools waits for them. */
+	pending?: readonly PendingNamespace[];
 	/**
 	 * What `load()` reads: the values the agent's earlier scripts stored, on the conversation's
 	 * path as it is now (a rewind takes back what the scripts after it stored).
@@ -330,9 +342,10 @@ export function createCodemodeTool(deps: {
 	spawn: () => Promise<ScriptWorker>;
 	/**
 	 * The line a tool puts before what it returns when that comes from outside, as an MCP tool
-	 * does: taken off for the script, which parses the rest, and put before the script's result.
+	 * does, or read for a scratch file that holds such content: taken off for the script, which
+	 * parses the rest, and put before the script's result.
 	 */
-	untrusted?: (toolName: string) => string | null;
+	untrusted?: (toolName: string, args: unknown) => string | null;
 	/** The namespace a tool belongs to, for `api()`: an MCP server's tools are under its id. */
 	namespaceOf?: (toolName: string) => DiscoveryNamespace | undefined;
 	/** Saves a long output or an image under the shell's /tmp, which read opens. */
@@ -343,6 +356,8 @@ export function createCodemodeTool(deps: {
 	startLimitMs?: number;
 	workers?: WorkerSlots;
 	workerWaitMs?: number;
+	/** How long a call waits for a connecting server; Pi's minute by default. */
+	pendingWaitMs?: number;
 }): AgentTool {
 	return tool({
 		name: CODEMODE_NAME,
@@ -405,30 +420,148 @@ export function createCodemodeTool(deps: {
 			}
 			const waited = Date.now() - started;
 
-			const declared = (t: AgentTool) => ({
-				name: t.name,
-				description: t.description,
-				inputSchema: t.parameters as Record<string, unknown>,
-				outputSchema: (t.outputSchema ?? TEXT_OUTPUT_SCHEMA) as Record<string, unknown>,
+			// Servers connecting when the script began, each with how it stopped connecting once it has.
+			const ended = new AbortController();
+			const pending = (host.pending ?? []).map((entry) => {
+				const state: { outcome?: { ok: true } | { ok: false; reason: string } } = {};
+				const ready = entry.ready(ended.signal).then(
+					() => {
+						state.outcome = { ok: true };
+					},
+					(error: unknown) => {
+						state.outcome = {
+							ok: false,
+							reason: error instanceof Error ? error.message : String(error),
+						};
+					},
+				);
+				return { namespace: entry.namespace, ready, state };
 			});
-			// Built on the first lookup, so a script that looks nothing up does not pay for it.
-			let catalog: DiscoveryCatalog | undefined;
+			const pendingNames = pending.map((p) => p.namespace.name);
+			const under = (namespace: string) =>
+				(host.current?.() ?? host.tools).filter((t) => t.name.startsWith(`${namespace}__`));
+			/** Waits until each of `entries` stopped connecting, a minute at most, or `on` aborts. */
+			const waitFor = async (entries: typeof pending, on: AbortSignal) => {
+				if (entries.length === 0) return;
+				let timer: number | undefined;
+				let onAbort = () => {};
+				try {
+					await Promise.race([
+						Promise.all(entries.map((e) => e.ready)),
+						new Promise<void>((resolve) => {
+							timer = window.setTimeout(
+								resolve,
+								deps.pendingWaitMs ?? PENDING_WAIT_MS,
+							);
+						}),
+						new Promise<void>((_resolve, reject) => {
+							onAbort = () =>
+								reject(new Error('The script ended before this call ran.'));
+							if (on.aborted) onAbort();
+							on.addEventListener('abort', onAbort, { once: true });
+						}),
+					]);
+				} finally {
+					window.clearTimeout(timer);
+					on.removeEventListener('abort', onAbort);
+				}
+			};
+			/** Why a call of a connecting server's tool cannot run, in Pi's words. */
+			const unavailable = (name: string, entry: (typeof pending)[number]) => {
+				const namespace = entry.namespace.name;
+				const outcome = entry.state.outcome;
+				const why =
+					outcome === undefined
+						? `${namespace} is still connecting after a minute`
+						: !outcome.ok
+							? `${namespace} failed to connect: ${outcome.reason}`
+							: undefined;
+				if (why) return `Tool "${name}" is not available: ${why}`;
+				const names = under(namespace).map((t) => t.name);
+				if (names.length === 0)
+					return `Tool "${name}" is not available: ${namespace} has no tools`;
+				const listed =
+					names.slice(0, MISSING_TOOL_LIST).join(', ') +
+					(names.length > MISSING_TOOL_LIST ? ', ...' : '');
+				return `Tool "${name}" is not available: ${namespace} has no such tool. Its tools: ${listed}`;
+			};
+
+			// Built on the first lookup, so a script that looks nothing up does not pay for it, and
+			// again once a connecting server is there, with its tools.
+			let catalog: { built: DiscoveryCatalog; settled: number } | undefined;
+			const settled = () => pending.filter((p) => p.state.outcome).length;
 			const catalogOf = (): DiscoveryCatalog => {
-				if (catalog) return catalog;
+				const now = settled();
+				if (catalog?.settled === now) return catalog.built;
 				const namespaces = new Map<string, DiscoveryNamespace>();
-				const tools = host.tools.map((t) => {
+				const known = new Set(host.tools.map((t) => t.name));
+				const arrived = pendingNames.flatMap(under).filter((t) => !known.has(t.name));
+				const tools = [...host.tools, ...arrived].map((t) => {
 					const namespace = deps.namespaceOf?.(t.name);
 					if (namespace && !namespaces.has(namespace.name))
 						namespaces.set(namespace.name, namespace);
-					return { ...declared(t), namespace: namespace?.name };
+					return { ...scriptDeclaration(t), namespace: namespace?.name };
 				});
-				catalog = { tools, namespaces: [...namespaces.values()] };
-				return catalog;
+				for (const p of pending)
+					if (!p.state.outcome)
+						namespaces.set(p.namespace.name, {
+							...(namespaces.get(p.namespace.name) ?? p.namespace),
+							pending: true,
+						});
+				catalog = { built: { tools, namespaces: [...namespaces.values()] }, settled: now };
+				return catalog.built;
 			};
 
+			/** The session's record of one call, made when the script makes it. */
+			const recordOf = (name: string, args: unknown): NestedToolCallRecord => {
+				if (calls.length >= MAX_CALLS)
+					throw new Error(`A script makes at most ${MAX_CALLS} tool calls.`);
+				const json = JSON.stringify(args ?? {});
+				const record: NestedToolCallRecord = {
+					id: `${callId}:${calls.length + 1}`,
+					name,
+					...(json.length <= RECORDED_ARGS_MAX
+						? { arguments: JSON.parse(json) as NestedToolCallRecord['arguments'] }
+						: { argumentsBytes: new TextEncoder().encode(json).length }),
+					status: 'unfinished',
+				};
+				calls.push(record);
+				return record;
+			};
 			// One call at a time, as Pi runs a batch with a sequential tool in it: a script's
 			// Promise.all must not run two changes side by side.
 			let turn: Promise<unknown> = Promise.resolve();
+			const run = (
+				t: AgentTool,
+				record: NestedToolCallRecord,
+				args: unknown,
+				on: AbortSignal,
+			): Promise<unknown> => {
+				const mark = deps.untrusted?.(t.name, args);
+				if (mark) marks.add(mark);
+				const result = turn.then(async () => {
+					// The script ended while this call waited its turn: it does not run.
+					if (on.aborted) throw new Error('The script ended before this call ran.');
+					const started = Date.now();
+					const outcome = await host.call(record.id, t.name, args, on);
+					record.durationMs = Date.now() - started;
+					let text = outcome.result.content
+						.map((c) => (c.type === 'text' ? c.text : ''))
+						.join('\n');
+					record.status = outcome.isError ? 'error' : 'ok';
+					if (outcome.isError) record.error = cutAt(text, 200);
+					// A tool with an output schema resolves to its structured result, also to one
+					// that reports a failure (an MCP result with isError).
+					if (t.outputSchema && outcome.result.structuredContent !== undefined)
+						return outcome.result.structuredContent;
+					if (outcome.isError) throw new Error(text || `Tool "${t.name}" failed`);
+					if (mark && text.startsWith(mark)) text = text.slice(mark.length);
+					return text;
+				});
+				turn = result.catch(() => {});
+				return result;
+			};
+
 			const computeMs = deps.computeLimitMs ?? COMPUTE_LIMIT_MS;
 			const startMs = deps.startLimitMs ?? START_LIMIT_MS;
 			let limit: 'start' | 'compute' | undefined;
@@ -455,69 +588,59 @@ export function createCodemodeTool(deps: {
 					tools: host.tools.map((t) => ({
 						name: t.name,
 						// ALL_TOOLS carries each tool's declaration, as Pi's does.
-						description: declarations.renderToolSample(declared(t)),
-						execute: async (args, context) => {
-							if (calls.length >= MAX_CALLS)
-								throw new Error(`A script makes at most ${MAX_CALLS} tool calls.`);
-							const json = JSON.stringify(args ?? {});
-							const record: NestedToolCallRecord = {
-								id: `${callId}:${calls.length + 1}`,
-								name: t.name,
-								...(json.length <= RECORDED_ARGS_MAX
-									? {
-											arguments: JSON.parse(
-												json,
-											) as NestedToolCallRecord['arguments'],
-										}
-									: { argumentsBytes: new TextEncoder().encode(json).length }),
-								status: 'unfinished',
-							};
-							calls.push(record);
-							const mark = deps.untrusted?.(t.name);
-							if (mark) marks.add(mark);
-							const result = turn.then(async () => {
-								// The script ended while this call waited its turn: it does not run.
-								if (context.signal.aborted)
-									throw new Error('The script ended before this call ran.');
-								const started = Date.now();
-								const outcome = await host.call(
-									record.id,
-									t.name,
-									args,
-									context.signal,
-								);
-								record.durationMs = Date.now() - started;
-								let text = outcome.result.content
-									.map((c) => (c.type === 'text' ? c.text : ''))
-									.join('\n');
-								record.status = outcome.isError ? 'error' : 'ok';
-								if (outcome.isError) record.error = cutAt(text, 200);
-								// A tool with an output schema resolves to its structured result, also
-								// to one that reports a failure (an MCP result with isError).
-								if (
-									t.outputSchema &&
-									outcome.result.structuredContent !== undefined
-								)
-									return outcome.result.structuredContent;
-								if (outcome.isError)
-									throw new Error(text || `Tool "${t.name}" failed`);
-								if (mark && text.startsWith(mark)) text = text.slice(mark.length);
-								return text;
-							});
-							turn = result.catch(() => {});
-							return result;
-						},
+						description: declarations.renderToolSample(scriptDeclaration(t)),
+						execute: (args, context) =>
+							run(t, recordOf(t.name, args), args, context.signal),
 					})),
 					globals: discovery.DISCOVERY_GLOBALS.map((name) => ({
 						name,
 						spread: true,
-						execute: (args: unknown) =>
-							discovery.discover(catalogOf(), name, args as unknown[]),
+						// A lookup that names a connecting server waits for it first, as in Pi.
+						execute: async (args: unknown, context: { signal: AbortSignal }) => {
+							const named = discovery
+								.namedNamespaces(catalogOf(), name, args as unknown[])
+								.flatMap((n) => (n.pending ? [n.name] : []));
+							await waitFor(
+								pending.filter((p) => named.includes(p.namespace.name)),
+								context.signal,
+							);
+							return discovery.discover(catalogOf(), name, args as unknown[]);
+						},
 					})),
 				});
 				sandbox = box;
-				result = await box.execute(code, { signal, store: host.store?.() ?? {} });
+				result = await box.execute(code, {
+					signal,
+					store: host.store?.() ?? {},
+					pendingNamespaces: pendingNames,
+					// A call of a connecting server's tool waits for it, then runs the tool its name
+					// names there, or fails saying why it cannot.
+					executePending: async (name, args, context) => {
+						const record = recordOf(name, args);
+						const entry = pending.find(
+							(p) =>
+								p.namespace.name ===
+								portable.pendingNamespaceOf(name, pendingNames),
+						)!;
+						let found: AgentTool | undefined;
+						try {
+							await waitFor([entry], context.signal);
+							found = portable.findToolNamed(under(entry.namespace.name), name);
+							if (!found) throw new Error(unavailable(name, entry));
+						} catch (error) {
+							record.status = 'error';
+							record.error = cutAt(
+								error instanceof Error ? error.message : String(error),
+								200,
+							);
+							throw error;
+						}
+						record.name = found.name;
+						return run(found, record, args, context.signal);
+					},
+				});
 			} finally {
+				ended.abort();
 				if (thread) {
 					signal?.removeEventListener('abort', thread.end);
 					thread.end();
@@ -580,7 +703,7 @@ export function createCodemodeTool(deps: {
 			if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
 			const images: string[] = [];
 			const shown = out.joinAdjacentText(
-				await out.saveImages(truncated.items, deps.save, images),
+				await out.saveImages(truncated.items, deps.save, images, prefix),
 			);
 			if (images.length > 0) details.images = images;
 			const header = `${failure ? 'Script failed' : 'Script completed'}\nWall time ${wall()} seconds\nOutput:\n`;

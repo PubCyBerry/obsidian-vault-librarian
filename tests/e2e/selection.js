@@ -8,9 +8,9 @@
 	const p = app.plugins.plugins['vault-librarian'];
 	const cfg = window.__batchCfg || {};
 	out.cfg = cfg;
-	const had = p.settings.toolDeferredByTool.bash;
+	const had = p.settings.toolExposure.bash;
 	const davWas = p.settings.webdav.enabled;
-	if (cfg.deferBash) p.settings.toolDeferredByTool.bash = true;
+	if (cfg.deferBash) p.settings.toolExposure.bash = 'deferred';
 	if (cfg.noDav) p.settings.webdav.enabled = false;
 	const c = p.controller;
 	const unsub = c.subscribe((e) => {
@@ -38,8 +38,8 @@
 		out.error = String(error?.stack || error);
 	} finally {
 		unsub();
-		if (had === undefined) delete p.settings.toolDeferredByTool.bash;
-		else p.settings.toolDeferredByTool.bash = had;
+		if (had === undefined) delete p.settings.toolExposure.bash;
+		else p.settings.toolExposure.bash = had;
 		p.settings.webdav.enabled = davWas;
 	}
 	out.running = false;

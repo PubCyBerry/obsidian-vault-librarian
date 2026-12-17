@@ -11,6 +11,29 @@ export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhi
 export type ToolPermission = 'always_allow' | 'approval_required' | 'blocked';
 /** How a batch of tool calls runs; a batch with any sequential tool runs sequentially (Pi). */
 export type ToolExecutionMode = 'parallel' | 'sequential';
+/**
+ * How the model reaches a tool, Pi's MCP `exposure`: declared to it upfront (`direct`), called
+ * from codemode scripts and listed in the codemode section (`codemode`), or declared once
+ * tool_search finds it (`deferred`). Scripts call all three; tool_search finds the last two. Pi's
+ * `hidden` is the Blocked permission here.
+ */
+export type ToolExposure = 'direct' | 'codemode' | 'deferred';
+
+/** Pi's `codemode` settings. */
+export interface CodemodeSettings {
+	/**
+	 * `on`: the declared tools a script gets a value from say what it resolves to, and the
+	 * codemode section lists the tools that are not declared. `only`: the `direct` tools scripts
+	 * can call are left out of the requests and listed in the section with their declarations, so
+	 * the model reaches them through codemode.
+	 */
+	mode: 'on' | 'only';
+	/**
+	 * Estimated tokens (characters / 4) the codemode section may spend on the declarations of the
+	 * tools it lists; past it, a tool is named or only its namespace is listed.
+	 */
+	inlineBudget: number;
+}
 export type ToolName =
 	| 'ls'
 	| 'find'
@@ -51,6 +74,8 @@ export interface McpServerConfig {
 	knownTools?: McpToolSummary[];
 	/** When it listed them, in milliseconds. */
 	toolsSeenAt?: number;
+	/** How the model reaches its tools, where a tool has no choice of its own; absent: codemode. */
+	exposure?: ToolExposure;
 }
 
 /** One WebDAV storage such as a NAS. The password lives in SecretStorage, never here. */
@@ -184,10 +209,16 @@ export interface LibrarianSettings {
 	/** Per tool; a tool absent here keeps its own default (write, edit and MCP tools: sequential). */
 	toolExecutionByTool: Record<string, ToolExecutionMode>;
 	/**
-	 * Per tool, and per skill under `skill:<name>`; absent means the default: DEFAULT_LISTED_TOOLS
-	 * listed, every other tool and skill deferred (found through tool_search and skill_search).
+	 * Per skill under `skill:<name>`; absent means deferred (found through skill_search). It
+	 * held the tools' choice too before MCP tools had an exposure; `toolExposure` holds that now.
 	 */
 	toolDeferredByTool: Record<string, boolean>;
+	/**
+	 * Per tool; absent means its MCP server's exposure, and for other tools `direct` for
+	 * DEFAULT_LISTED_TOOLS and `deferred` for the rest.
+	 */
+	toolExposure: Record<string, ToolExposure>;
+	codemode: CodemodeSettings;
 	mcpServers: McpServerConfig[];
 	webdav: WebDavSettings;
 	/** Where "Open chat" puts the view when none is open yet. */
@@ -289,6 +320,8 @@ export const DEFAULT_SETTINGS: LibrarianSettings = {
 	toolExecution: 'parallel',
 	toolExecutionByTool: {},
 	toolDeferredByTool: {},
+	toolExposure: {},
+	codemode: { mode: 'on', inlineBudget: 0 },
 	mcpServers: [],
 	webdav: { enabled: false, url: '', username: '' },
 	chatLocation: 'sidebar',
@@ -312,6 +345,23 @@ export const DEFAULT_SETTINGS: LibrarianSettings = {
 	readLineLimit: 200,
 };
 
+/**
+ * Before MCP tools had an exposure, a tool was listed or deferred (`toolDeferredByTool`): that
+ * choice becomes its exposure, `direct` or `deferred`, and the skills keep theirs. A tool without
+ * one takes the default, which for an MCP tool is now its server's, `codemode` unless set.
+ */
+function exposureOf(
+	s: Partial<LibrarianSettings>,
+): Pick<LibrarianSettings, 'toolDeferredByTool' | 'toolExposure'> {
+	const toolExposure = { ...(s.toolExposure ?? {}) };
+	const toolDeferredByTool: Record<string, boolean> = {};
+	for (const [key, deferred] of Object.entries(s.toolDeferredByTool ?? {})) {
+		if (key.startsWith('skill:')) toolDeferredByTool[key] = deferred;
+		else toolExposure[key] ??= deferred ? 'deferred' : 'direct';
+	}
+	return { toolDeferredByTool, toolExposure };
+}
+
 /** Deep-ish merge of stored data over the defaults so that new fields get their default. */
 export function mergeSettings(stored: unknown): LibrarianSettings {
 	// Before 2.15.0 the user's prompt came after the built-in one and AGENTS.md as an addition.
@@ -333,7 +383,8 @@ export function mergeSettings(stored: unknown): LibrarianSettings {
 		...s,
 		toolExecution: s.toolExecution ?? (legacySequential ? 'sequential' : 'parallel'),
 		toolExecutionByTool: { ...(s.toolExecutionByTool ?? {}) },
-		toolDeferredByTool: { ...(s.toolDeferredByTool ?? {}) },
+		...exposureOf(s),
+		codemode: { ...DEFAULT_SETTINGS.codemode, ...(s.codemode ?? {}) },
 		toolPermissions: { byTool },
 		context: { ...DEFAULT_SETTINGS.context, ...(s.context ?? {}) },
 		mcpServers: (s.mcpServers ?? []).map((m) => ({ ...m, toolHashes: m.toolHashes ?? {} })),

@@ -41,12 +41,18 @@ import {
 } from './skills/skill-manager';
 import { StartupLog } from './startup-log';
 import { SecretStore } from './storage/secret-store';
-import { createCodemodeTool } from './tools/codemode';
+import { CODEMODE_NAME, createCodemodeTool, type PendingNamespace } from './tools/codemode';
 import { spawnScriptWorker } from './tools/codemode-spawn';
 import { isAgentsPath, isSkillsPath } from './tools/path-policy';
 import { createVaultTools, resultBudget, type ToolDeps } from './tools/registry';
 import { ToolRegistry } from './tools/tool-registry';
-import { DEFAULT_LISTED_TOOLS, type LibrarianSettings, mergeSettings } from './types';
+import {
+	DEFAULT_LISTED_TOOLS,
+	type LibrarianSettings,
+	type McpServerConfig,
+	mergeSettings,
+	type ToolExposure,
+} from './types';
 import { LibrarianView, VIEW_TYPE_LIBRARIAN } from './ui/chat-view';
 import { noteVisibility } from './visibility';
 import { WEBDAV_SECRET_ID, WebDavClient } from './webdav/webdav-client';
@@ -57,6 +63,15 @@ const DEVICE_ID_KEY = 'librarian-device-id';
 const TAKEN_HANDOFFS_KEY = 'librarian-taken-handoffs';
 /** How long after the MCP servers began to connect a turn still waits for their tools. */
 const MCP_WAIT_MS = 10_000;
+
+/**
+ * An MCP server's namespace in codemode: its id, which starts its tools' names, also found by its
+ * name. The server's instructions are not its description here: the section is in the system
+ * prompt, and what a server says is marked untrusted everywhere else.
+ */
+function serverNamespace(server: McpServerConfig): { name: string; aliases: string[] } {
+	return { name: server.id, aliases: server.name === server.id ? [] : [server.name] };
+}
 
 export default class LibrarianPlugin extends Plugin {
 	settings!: LibrarianSettings;
@@ -279,6 +294,7 @@ export default class LibrarianPlugin extends Plugin {
 				mutation,
 				describe: (path) => this.agentDefs.describe(path) ?? this.skills.describe(path),
 				scratch: (path) => shell.scratch(path),
+				scratchMarks: (path) => shell.marksOf(path),
 			};
 			const shell = new ShellSession({
 				app: this.app,
@@ -298,7 +314,8 @@ export default class LibrarianPlugin extends Plugin {
 				passBy: () => [this.sessions.sessionsDir, this.sessions.snapshotsDir],
 			});
 			// Everything registered, with the execution policy from settings applied; the registry
-			// decides which of these the model sees (deferred tools wait for tool_search).
+			// decides which of these the model sees (the tools that are not direct wait for
+			// tool_search, and scripts call them).
 			const registry = new ToolRegistry({
 				registered: () => {
 					const deferred = deferredSkills();
@@ -310,13 +327,17 @@ export default class LibrarianPlugin extends Plugin {
 						createCodemodeTool({
 							host: (id) => controller.scriptHost(id),
 							spawn: spawnScriptWorker,
-							untrusted: (name) => {
+							untrusted: (name, args) => {
 								const server = this.mcpServerNameOf(name);
-								return server ? untrustedPrefix(server) : null;
+								if (server) return untrustedPrefix(server);
+								const path = (args as { path?: unknown } | null)?.path;
+								return name === 'read' && typeof path === 'string'
+									? (shell.marksOf(path.trim()) ?? null)
+									: null;
 							},
 							namespaceOf: (name) => this.mcpNamespaceOf(name),
-							save: (prefix, extension, data) =>
-								shell.saveScratch(prefix, extension, data),
+							save: (prefix, extension, data, marks) =>
+								shell.saveScratch(prefix, extension, data, marks),
 							resultChars: () => resultBudget(this.settings),
 						}),
 						// With the agents it can start listed in its description.
@@ -348,8 +369,10 @@ export default class LibrarianPlugin extends Plugin {
 				sourceOf: (t) =>
 					this.mcpServerNameOf(t.name) ??
 					(t.name.startsWith('webdav_') ? 'WebDAV' : 'vault'),
-				deferred: (t) => this.toolDeferredOf(t.name),
+				exposure: (t) => this.toolExposureOf(t.name),
+				scripts: () => this.permissions.get(CODEMODE_NAME) !== 'blocked',
 				budget: () => resultBudget(this.settings),
+				ready: () => this.mcpSettled(MCP_WAIT_MS),
 			});
 			controller = new AgentController({
 				app: this.app,
@@ -377,7 +400,12 @@ export default class LibrarianPlugin extends Plugin {
 					return skillsSection(listed, deferred);
 				},
 				agentDefinition: (name) => this.agentDefs.get(name),
-				toolsReady: () => this.mcpFirstUse.ready(),
+				toolsReady: () => this.mcpReady(),
+				codemode: {
+					exposureOf: (name) => this.toolExposureOf(name),
+					namespaceOf: (name) => this.mcpNamespaceOf(name),
+					pending: () => this.mcpPending(),
+				},
 				hiddenFilesChanged: rescanHidden,
 				registeredTools: () => registry.entries().map((e) => e.tool),
 				readsOnly: (name) =>
@@ -674,17 +702,93 @@ export default class LibrarianPlugin extends Plugin {
 	 * the tool's name, also found by the server's name.
 	 */
 	mcpNamespaceOf(toolName: string): { name: string; aliases: string[] } | undefined {
+		const server = this.mcpServerOf(toolName);
+		return server && serverNamespace(server);
+	}
+
+	/** The MCP server whose tool this is: its id starts the tool's name. */
+	private mcpServerOf(toolName: string): McpServerConfig | undefined {
 		const sep = toolName.indexOf('__');
 		if (sep < 0) return undefined;
 		const id = toolName.slice(0, sep);
-		const server = this.settings.mcpServers.find((s) => s.id === id);
-		if (!server) return undefined;
-		return { name: id, aliases: server.name === id ? [] : [server.name] };
+		return this.settings.mcpServers.find((s) => s.id === id);
 	}
 
 	/**
-	 * Deferred tools and skills are not listed to the model until tool_search or skill_search
-	 * finds them. By default only the vault search and edit tools, bash and skill_search are listed.
+	 * How the model reaches a tool: the tool's own choice, else for an MCP tool its server's
+	 * (`codemode` unless set, as in Pi), else `direct` for the vault search and edit tools, bash,
+	 * codemode, skill_search and spawn_agent and `deferred` for the rest.
+	 */
+	toolExposureOf(name: string): ToolExposure {
+		return this.settings.toolExposure[name] ?? this.defaultExposureOf(name);
+	}
+
+	/** The exposure a tool has without a choice of its own. */
+	defaultExposureOf(name: string): ToolExposure {
+		const server = this.mcpServerOf(name);
+		if (server) return server.exposure ?? 'codemode';
+		return DEFAULT_LISTED_TOOLS.has(name) ? 'direct' : 'deferred';
+	}
+
+	/** The exposures a server's tools can have, known before it connects (Pi). */
+	private mcpExposures(server: McpServerConfig): Set<ToolExposure> {
+		const out = new Set<ToolExposure>([server.exposure ?? 'codemode']);
+		for (const [name, exposure] of Object.entries(this.settings.toolExposure))
+			if (name.startsWith(`${server.id}__`)) out.add(exposure);
+		return out;
+	}
+
+	/**
+	 * The MCP servers still connecting whose tools are not all declared: the codemode section
+	 * lists each as connecting, and a script's call of one of its tools waits for it.
+	 */
+	mcpPending(): PendingNamespace[] {
+		return this.settings.mcpServers
+			.filter((server) => {
+				const exposures = this.mcpExposures(server);
+				return (
+					this.mcp.connecting(server.id) &&
+					(exposures.has('codemode') || exposures.has('deferred'))
+				);
+			})
+			.map((server) => ({
+				namespace: serverNamespace(server),
+				ready: async (signal) => {
+					void this.connectMcp();
+					const state = await this.mcp.settled(server.id, signal);
+					if (state.status !== 'ready') throw new Error(state.message ?? state.status);
+				},
+			}));
+	}
+
+	/**
+	 * What a turn waits for before its request: the servers when some of their tools are declared
+	 * (`direct`), as Pi's first prompt waits only for those. Scripts and tool_search wait for the
+	 * others when they need them.
+	 */
+	private mcpReady(): Promise<void> {
+		const direct = this.settings.mcpServers.some(
+			(server) => server.enabled && this.mcpExposures(server).has('direct'),
+		);
+		if (direct) return this.mcpFirstUse.ready();
+		void this.connectMcp();
+		return Promise.resolve();
+	}
+
+	/** Resolves once no MCP server is connecting, or after `ms`. */
+	private async mcpSettled(ms: number): Promise<void> {
+		void this.connectMcp();
+		const stop = new AbortController();
+		const timer = window.setTimeout(() => stop.abort(), ms);
+		await Promise.all(
+			this.settings.mcpServers.map((server) => this.mcp.settled(server.id, stop.signal)),
+		);
+		window.clearTimeout(timer);
+	}
+
+	/**
+	 * Deferred skills are not listed to the model until skill_search finds them; by default none
+	 * is listed.
 	 */
 	toolDeferredOf(name: string): boolean {
 		return this.settings.toolDeferredByTool[name] ?? !DEFAULT_LISTED_TOOLS.has(name);

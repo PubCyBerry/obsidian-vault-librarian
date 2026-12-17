@@ -35,6 +35,8 @@ export interface ToolDeps {
 	describe?: (path: string) => Record<string, unknown> | null;
 	/** The conversation's shell scratch files, which read opens by their /tmp path. */
 	scratch?: ScratchReader;
+	/** The untrusted lines of a scratch file that holds an MCP server's content. */
+	scratchMarks?: (path: string) => string | undefined;
 }
 
 /** The largest picture read hands to the model. Providers refuse or shrink larger ones. */
@@ -593,7 +595,7 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 				const image = base64(data);
 				return {
 					content: [
-						{ type: 'text', text: note },
+						{ type: 'text', text: (deps.scratchMarks?.(path) ?? '') + note },
 						{ type: 'image', data: image, mimeType: type },
 					],
 					details: { images: [path] },
@@ -637,7 +639,14 @@ export function createReadTool(deps: ToolDeps): AgentTool {
 				),
 			);
 			const [first] = result.content;
-			return { ...result, structuredContent: first?.type === 'text' ? first.text : '' };
+			const shown = first?.type === 'text' ? first.text : '';
+			// A scratch file with an MCP server's content says so whatever part of it is read.
+			const marks = deps.scratchMarks?.(path);
+			return {
+				...result,
+				...(marks ? { content: [{ type: 'text' as const, text: marks + shown }] } : {}),
+				structuredContent: shown,
+			};
 		},
 	});
 }

@@ -28,7 +28,7 @@ function registry() {
 	return new ToolRegistry({
 		registered: () => tools,
 		sourceOf: (t) => (t.name.includes('__') ? t.name.split('__')[0]! : 'vault'),
-		deferred: (t) => t.name.includes('__'),
+		exposure: (t) => (t.name.includes('__') ? 'deferred' : 'direct'),
 	});
 }
 
@@ -85,6 +85,50 @@ describe('deferred tools (LIB-TEST-137)', () => {
 		expect(r.visible().map((t) => t.name)).toEqual(['read', TOOL_SEARCH_NAME]);
 	});
 
+	it("keeps codemode tools for scripts and the codemode section, found by tool_search too, as Pi's", async () => {
+		let scripts = true;
+		let waited = 0;
+		const r = new ToolRegistry({
+			registered: () => tools,
+			sourceOf: (t) => (t.name.includes('__') ? t.name.split('__')[0]! : 'vault'),
+			exposure: (t) =>
+				t.name.startsWith('outline__')
+					? 'codemode'
+					: t.name.startsWith('calendar__')
+						? 'deferred'
+						: 'direct',
+			scripts: () => scripts,
+			ready: async () => {
+				waited++;
+			},
+		});
+		expect(r.visible().map((t) => t.name)).toEqual(['read', TOOL_SEARCH_NAME]);
+		const search = r.visible().find((t) => t.name === TOOL_SEARCH_NAME)!;
+		// The codemode section names those; tool_search names the deferred ones.
+		expect(search.description).not.toContain('outline__');
+		expect(search.description).toContain('- calendar: calendar__list_events');
+		const result = await search.execute('id', { query: 'outline documents' } as never);
+		expect((result.content[0] as { text: string }).text).toContain('outline__list_documents');
+		// What a server still connecting has comes with the search.
+		expect(waited).toBe(1);
+		expect(r.visible().map((t) => t.name)).toContain('outline__list_documents');
+		// With codemode Blocked no script runs: the codemode tools are found as deferred ones.
+		scripts = false;
+		r.reset();
+		const fallback = r.visible().find((t) => t.name === TOOL_SEARCH_NAME)!;
+		expect(fallback.description).toContain(
+			'- outline: outline__list_documents, outline__create_document',
+		);
+		// tool_search is offered for the deferred tools only, not for the codemode ones.
+		const only = new ToolRegistry({
+			registered: () => tools,
+			sourceOf: () => 'vault',
+			exposure: (t) => (t.name.includes('__') ? 'codemode' : 'direct'),
+			scripts: () => true,
+		});
+		expect(only.visible().map((t) => t.name)).toEqual(['read']);
+	});
+
 	it('hints at English when a non-ASCII query finds nothing', async () => {
 		const search = registry()
 			.visible()
@@ -100,10 +144,10 @@ describe('deferred tools (LIB-TEST-137)', () => {
 		const r = new ToolRegistry({
 			registered: () => tools,
 			sourceOf: () => 'vault',
-			deferred: () => false,
+			exposure: () => 'direct',
 		});
 		expect(r.visible().map((t) => t.name)).not.toContain(TOOL_SEARCH_NAME);
-		expect(mergeSettings({}).toolDeferredByTool).toEqual({});
+		expect(mergeSettings({}).toolExposure).toEqual({});
 	});
 
 	it('LIB-TEST-267: a match carries a short description and the result keeps within its budget', async () => {
@@ -113,7 +157,7 @@ describe('deferred tools (LIB-TEST-137)', () => {
 		const r = new ToolRegistry({
 			registered: () => long,
 			sourceOf: () => 'Atlassian',
-			deferred: () => true,
+			exposure: () => 'deferred',
 			budget: () => 2000,
 		});
 		const search = r.visible().find((t) => t.name === TOOL_SEARCH_NAME)!;

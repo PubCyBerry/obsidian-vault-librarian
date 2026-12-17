@@ -112,6 +112,46 @@ describe('the tools an MCP server offers, for Settings (issue #79)', () => {
 	});
 });
 
+describe('MCP servers still connecting, for codemode (Pi)', () => {
+	it('is connecting until it has a state, and settled() resolves once it is not, or on abort', async () => {
+		const settings = mergeSettings({
+			mcpServers: [
+				{ id: 'outline', name: 'Outline', url: 'https://o.example/mcp', enabled: true },
+				{ id: 'off', name: 'Off', url: 'https://f.example/mcp', enabled: false },
+			],
+		});
+		const manager = new McpManager({
+			settings: () => settings,
+			save: async () => {},
+			secrets: {} as SecretStore,
+			permissions: new ToolPermissionManager(
+				() => settings,
+				async () => undefined,
+			),
+			clientVersion: 'test',
+			open: () => {},
+			notice: () => {},
+		});
+		const set = (state: object) =>
+			(manager as unknown as { setState(id: string, s: object): void }).setState(
+				'outline',
+				state,
+			);
+		// Not connected yet: the first chat starts it (PR #104), and a call waits for it.
+		expect(manager.connecting('outline')).toBe(true);
+		expect(manager.connecting('off')).toBe(false);
+		const settled = manager.settled('outline');
+		set({ status: 'connecting', tools: [] });
+		set({ status: 'ready', tools: [] });
+		expect((await settled).status).toBe('ready');
+		set({ status: 'connecting', tools: [] });
+		const stop = new AbortController();
+		const waiting = manager.settled('outline', stop.signal);
+		stop.abort();
+		expect((await waiting).status).toBe('connecting');
+	});
+});
+
 describe('MCP permission groups (LIB-TEST-108)', () => {
 	it('adds a group per server and never lets a destructive tool be always allowed', async () => {
 		const settings = mergeSettings({});

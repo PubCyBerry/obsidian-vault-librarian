@@ -117,6 +117,9 @@ describe('settings pages', () => {
 			// A settings backup to carry to another device (LIB-TEST-242).
 			'Export settings',
 			'Restore',
+			// Pi's codemode settings.
+			'Codemode mode',
+			'Codemode inline budget',
 		])
 			expect(all.some((r) => text(r).includes(query))).toBe(true);
 	});
@@ -191,6 +194,25 @@ describe('settings pages', () => {
 		expect(mergeSettings({ systemPrompt: '', customSystemPrompt: 'x' }).systemPrompt).toBe('');
 		expect(systemPromptOf(mergeSettings({}))).toBe(DEFAULT_SYSTEM_PROMPT);
 		expect(mergeSettings({}).maxSubagents).toBe(3);
+	});
+
+	it("moves a tool's listed or deferred choice to its exposure, keeping the skills' choice", () => {
+		const moved = mergeSettings({
+			toolDeferredByTool: { bash: true, ls: false, notion__search: false, 'skill:a': true },
+			toolExposure: { ls: 'codemode' },
+		});
+		expect(moved.toolExposure).toEqual({
+			bash: 'deferred',
+			ls: 'codemode',
+			notion__search: 'direct',
+		});
+		expect(moved.toolDeferredByTool).toEqual({ 'skill:a': true });
+		// Pi's defaults.
+		expect(mergeSettings({}).codemode).toEqual({ mode: 'on', inlineBudget: 0 });
+		expect(mergeSettings({ codemode: { mode: 'only' } }).codemode).toEqual({
+			mode: 'only',
+			inlineBudget: 0,
+		});
 	});
 
 	it('LIB-TEST-207: lists offer their add action and an empty state', () => {

@@ -18,7 +18,8 @@ import type {
 	SessionEvent,
 	SessionEventInput,
 } from '../session/session-types';
-import { codemodeSection, withScriptOutputs } from '../tools/codemode';
+import { CODEMODE_NAME } from '../tools/codemode';
+import { type CodemodeView, codemodeSection, offeredTools } from '../tools/codemode-section';
 import { resultBudget } from '../tools/registry';
 import type { ThinkingLevel } from '../types';
 import { wasHiddenSince, whenVisible } from '../visibility';
@@ -58,6 +59,13 @@ export function wrapUpPrompt(reason: string): string {
 	return `${reason}. Do not call any more tools. Answer the task now with what you have found so far: what you established, with the notes it rests on, and what is left undone.`;
 }
 
+/** A sub-agent's Pi agent, what its scripts can call, and its log. */
+interface SubagentScripts {
+	agent: Agent;
+	scriptTools: () => AgentTool[];
+	events: () => IndexedEvent[];
+}
+
 /**
  * Runs sub-agents for the controller (LIB-FEAT-139): each spawn_agent call gets a Pi Agent of its
  * own, run to its end under the user's permissions, with its own loop limits, AGENTS.md
@@ -71,13 +79,10 @@ export class SubagentRunner {
 	/** Which sub-agent made a call, for the approvals its shell commands ask for. */
 	private readonly callOwner = new Map<string, SubagentState>();
 	/**
-	 * The Pi agent each sub-agent runs as, the tools it has now and its log, for the calls a script
-	 * makes inside it and what its `load()` reads.
+	 * The Pi agent each sub-agent runs as, the tools its scripts can call now and its log, for the
+	 * calls a script makes inside it and what its `load()` reads.
 	 */
-	private readonly piAgents = new WeakMap<
-		SubagentState,
-		{ agent: Agent; tools: () => AgentTool[]; events: () => IndexedEvent[] }
-	>();
+	private readonly piAgents = new WeakMap<SubagentState, SubagentScripts>();
 	/** The agents at work, each by the promise of its end. */
 	private readonly working = new Set<Promise<void>>();
 	/** Agents that ended and whose word has not reached the main agent yet (LIB-FEAT-311). */
@@ -101,9 +106,7 @@ export class SubagentRunner {
 	}
 
 	/** The Pi agent and tools of the sub-agent that made a call; undefined for a call of the main agent. */
-	piAgentOf(
-		toolCallId: string,
-	): { agent: Agent; tools: () => AgentTool[]; events: () => IndexedEvent[] } | undefined {
+	piAgentOf(toolCallId: string): SubagentScripts | undefined {
 		const state = this.callOwner.get(toolCallId);
 		return state && this.piAgents.get(state);
 	}
@@ -317,6 +320,7 @@ export class SubagentRunner {
 		def: AgentDefinition,
 		title: string,
 		tools: AgentTool[],
+		view: CodemodeView,
 	): Promise<string> {
 		const { deps } = this.c;
 		const s = deps.settings();
@@ -325,7 +329,7 @@ export class SubagentRunner {
 				systemPrompt: def.prompt ?? systemPromptOf(s),
 				vaultAgentsMd: await deps.prompt.loadVaultAgentsMd(s.useVaultAgentsMd),
 				skillCatalog: tools.some((t) => t.name === 'read') ? deps.skillCatalog() : '',
-				codemode: codemodeSection(tools),
+				codemode: await codemodeSection(view),
 			}),
 		];
 		const preloaded: string[] = [];
@@ -359,15 +363,27 @@ export class SubagentRunner {
 		await this.log(state, { type: 'user', content: state.task });
 		// Its definition's tools, bar spawn_agent: one level of agents only. A tool it may not
 		// have is not in its list, so the model never sees it.
+		const registered = () =>
+			c.deps.permissions.getExposedTools(c.deps.registeredTools?.() ?? c.deps.tools());
 		const tools = () =>
+			toolsFor(def, c.exposedTools(), registered(), c.deps.readsOnly ?? (() => false)).filter(
+				(t) => t.name !== SPAWN_AGENT_NAME,
+			);
+		// What its scripts can call: its tools, declared to it or not.
+		const scriptTools = () =>
 			toolsFor(
 				def,
-				c.exposedTools(),
-				c.deps.permissions.getExposedTools(c.deps.registeredTools?.() ?? c.deps.tools()),
+				c.reachableTools(),
+				registered(),
 				c.deps.readsOnly ?? (() => false),
-			).filter((t) => t.name !== SPAWN_AGENT_NAME);
-		const prompt = await this.agentPrompt(def, state.title, tools());
-		const offered = () => withScriptOutputs(tools());
+			).filter((t) => t.name !== SPAWN_AGENT_NAME && t.name !== CODEMODE_NAME);
+		const view = () =>
+			c.codemodeView(
+				tools().some((t) => t.name === CODEMODE_NAME),
+				scriptTools(),
+			);
+		const prompt = await this.agentPrompt(def, state.title, tools(), view());
+		const offered = () => offeredTools(tools(), view());
 		const leading = createInitialSystemMessage(
 			prompt,
 			(await offered()).map(toToolDeclaration),
@@ -425,7 +441,7 @@ export class SubagentRunner {
 				context: { messages: ctx.context.messages, tools: await offered() },
 			}),
 		});
-		this.piAgents.set(state, { agent, tools, events: () => state.events });
+		this.piAgents.set(state, { agent, scriptTools, events: () => state.events });
 		agent.subscribe(async (event) => {
 			if (event.type === 'turn_start') requestStart = Date.now();
 			else if (
