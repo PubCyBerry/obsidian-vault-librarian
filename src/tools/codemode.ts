@@ -33,8 +33,10 @@ const MEMORY_LIMIT_BYTES = (Platform.isMobile ? 64 : 256) * 1024 * 1024;
 const MAX_WORKERS = 2;
 /** How long a script waits for a free worker before it fails without running. */
 const WORKER_WAIT_MS = 60_000;
-/** Room in a result for its header, the truncation notes and the image paths. */
+/** Room in a result for its header and the truncation notes. */
 const RESULT_NOTES_CHARS = 400;
+/** Room for the line with the path of each image, `[Image saved to /tmp/… (image/png, 12.3KB)]`. */
+const IMAGE_NOTE_CHARS = 100;
 /** What a tool without an output schema resolves to in a script: its text. */
 const TEXT_OUTPUT_SCHEMA = { type: 'string' };
 /** A loop that only calls tools computes next to nothing; this ends it. */
@@ -563,7 +565,8 @@ export function createCodemodeTool(deps: {
 			const room =
 				(deps.resultChars?.() ?? Number.POSITIVE_INFINITY) -
 				prefix.length -
-				RESULT_NOTES_CHARS;
+				RESULT_NOTES_CHARS -
+				IMAGE_NOTE_CHARS * items.filter((item) => item.type === 'image').length;
 			const budget = Math.min(
 				(options.maxOutputTokens ?? out.DEFAULT_MAX_OUTPUT_TOKENS) * out.CHARS_PER_TOKEN,
 				Math.max(1000, room),
@@ -572,6 +575,7 @@ export function createCodemodeTool(deps: {
 				out.joinAdjacentText(items),
 				budget,
 				deps.save,
+				prefix,
 			);
 			if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
 			const images: string[] = [];

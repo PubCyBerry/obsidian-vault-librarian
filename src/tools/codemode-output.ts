@@ -3,18 +3,29 @@
  * (dist/extensions/codemode/execute.js and dist/core/tools/truncate.js), with the full output and
  * images saved through the shell's /tmp instead of the OS temp folder.
  *
- * MIT License, Copyright (c) Mario Zechner. Permission is hereby granted, free of charge, to
- * any person obtaining a copy of this software and associated documentation files (the
- * "Software"), to deal in the Software without restriction, including without limitation the
- * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
- * Software, and to permit persons to whom the Software is furnished to do so, subject to the
- * following conditions: The above copyright notice and this permission notice shall be included
- * in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
- * WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
- * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
- * THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ * The license of the Pi repository (github.com/earendil-works/pi, LICENSE at v1.10.0):
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Earendil Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
 
 /** One item of a script's output, as pi-codemode gives it. */
@@ -160,12 +171,14 @@ function sliceTail(text: string, max: number): string {
 /**
  * Apply the budget, in characters: when the combined text exceeds it, the text items become one
  * item that keeps the start and end of the text, and images follow it. The full text is saved to
- * a /tmp file of the shell, which read opens.
+ * a /tmp file of the shell, which read opens. `marks`, the lines that say the output holds an
+ * MCP server's content, start the file as they start the result: read does not add them.
  */
 export async function truncateOutput(
 	items: readonly ResultItem[],
 	budget: number,
 	save?: SaveScratch,
+	marks = '',
 ): Promise<{ items: ResultItem[]; fullOutputPath?: string }> {
 	const texts = items.flatMap((item) => (item.type === 'text' ? [item.text] : []));
 	const combined = texts.join('\n');
@@ -177,7 +190,7 @@ export async function truncateOutput(
 	let path: string | undefined;
 	try {
 		if (!save) throw new Error('there is no shell to keep it in');
-		path = await save('codemode', '.txt', combined);
+		path = await save('codemode', '.txt', marks + combined);
 		text += `\n\n[Full output: ${path} (read with offset/limit)]`;
 	} catch (error) {
 		text += `\n\n[Could not save the full output: ${error instanceof Error ? error.message : String(error)}]`;
