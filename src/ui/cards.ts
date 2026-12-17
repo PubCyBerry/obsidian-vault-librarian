@@ -181,7 +181,8 @@ export function describeCall(
 		case 'bash':
 		case 'codemode': {
 			// Its result is the output as text: the first line, and how much more there is.
-			const output = (result ?? '').split('\n').filter((l) => l.trim());
+			const lines = (result ?? '').split('\n').filter((l) => l.trim());
+			const output = name === 'codemode' ? scriptOutput(lines) : lines;
 			const more = output.length > 1 ? `, ${counted(output.length - 1, 'more line')}` : '';
 			return {
 				gist: short(firstLine(str(name === 'bash' ? args.command : args.code))),
@@ -195,6 +196,24 @@ export function describeCall(
 				outcome: result && !parsed ? short(firstLine(result), 80) : '',
 			};
 	}
+}
+
+/**
+ * A script's result without what comes before its output: the lines that mark an MCP server's
+ * content, and Pi's header (`Script completed`, the wall time, `Output:`). A failed script that
+ * gave nothing starts with its error. Results logged before the header came start with the output.
+ */
+function scriptOutput(lines: string[]): string[] {
+	let start = 0;
+	while (lines[start]?.startsWith('[Untrusted content from MCP server ')) start++;
+	if (
+		/^Script (completed|failed)$/.test(lines[start] ?? '') &&
+		/^Wall time /.test(lines[start + 1] ?? '') &&
+		lines[start + 2] === 'Output:'
+	)
+		start += 3;
+	if (lines[start] === 'Script error:') start++;
+	return lines.slice(start);
 }
 
 /** One-line summary of a call: what it was given, and for a vault tool what it came to. */
