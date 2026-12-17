@@ -781,6 +781,11 @@ describe('agent definitions (LIB-TEST-270)', () => {
 		// An agent that only reads gets no scripts: a script is not a tool that only reads.
 		expect(declared(h.requests.look![0]!)).not.toContain('codemode');
 		expect(declared(h.requests.try![0]!)).toContain('codemode');
+		// Nor the section on them, which an agent with its own prompt gets with the tool.
+		const system = (run: string) =>
+			(h.requests[run]![0]!.messages[0] as { content: string }).content;
+		expect(system('look')).not.toContain('\n<codemode>\n');
+		expect(system('try')).toContain('<codemode>\n- codemode: Run JavaScript');
 		// One that may not ask is refused inside its script as it is outside one.
 		expect(results('try')[0]).toMatch(
 			/Script failed: Error: The quiet agent may not ask for approval/,

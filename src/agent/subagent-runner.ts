@@ -13,6 +13,7 @@ import {
 } from '../provider/provider-manager';
 import { replay } from '../session/session-manager';
 import type { AgentOutcome, SessionEvent, SessionEventInput } from '../session/session-types';
+import { codemodeSection } from '../tools/codemode';
 import { resultBudget } from '../tools/registry';
 import type { ThinkingLevel } from '../types';
 import { wasHiddenSince, whenVisible } from '../visibility';
@@ -313,6 +314,7 @@ export class SubagentRunner {
 				systemPrompt: def.prompt ?? systemPromptOf(s),
 				vaultAgentsMd: await deps.prompt.loadVaultAgentsMd(s.useVaultAgentsMd),
 				skillCatalog: tools.some((t) => t.name === 'read') ? deps.skillCatalog() : '',
+				codemode: codemodeSection(tools),
 			}),
 		];
 		const preloaded: string[] = [];

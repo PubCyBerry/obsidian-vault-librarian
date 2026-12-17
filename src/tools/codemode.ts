@@ -24,13 +24,42 @@ const MAX_CALLS = 1000;
 /** Arguments longer than this as JSON stay out of the session's record of a script's calls. */
 const RECORDED_ARGS_MAX = 2000;
 
-const DESCRIPTION = `Run JavaScript that calls your other tools, for work that takes many calls or a result too long to read whole: loop over notes, filter, count, and return only what you need.
+/**
+ * Pi's `CODEMODE_DESCRIPTION` (pi-codemode 1.10.0, MIT) without what scripts here do not have yet:
+ * `api()`, `image()`, `store()`/`load()` and the options line. Pi leaves the rest to its
+ * docs/codemode.md, which the model here cannot read, so the last paragraph says it.
+ */
+const DESCRIPTION = `Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are \`await tools.<name>(args)\`: the tools you are offered, with \`_\` for each character of a name that is not valid in an identifier. Calls resolve to the text a direct call returns (\`JSON.parse\` it when it is JSON) and reject on failure with an Error that carries the tool's error text. Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script.
+Also: \`console.log()\`, \`exit()\`, \`ALL_TOOLS\` (every tool scripts can call, as \`{ name, description }\`).
+No network, files, timers or modules: a script reaches the outside world only through tools. Each call is allowed, asked about or blocked as a direct call is, and calls made before a failure are not undone. A script makes at most ${MAX_CALLS} calls and computes for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time it waits for its calls.`;
 
-- \`code\` is the body of an async function: \`await\` and \`return\` work.
-- \`await tools.<name>(args)\` calls a tool with the arguments of a direct call, and \`tools["<name>"]\` does for a name that is not an identifier. It resolves to the text a direct call returns (\`JSON.parse\` it when it is JSON) and throws when the call fails. \`ALL_TOOLS\` lists the names.
-- \`text(value)\` and \`console.log\` add to the output; the returned value ends it.
-- Nothing else exists: no network, files, timers or modules.
-- Each call is allowed, asked about or blocked as a direct call is, and the calls run one at a time. A script makes at most ${MAX_CALLS} calls and may compute for ${COMPUTE_LIMIT_MS / 1000} seconds in all, not counting the time it waits for its calls.`;
+/**
+ * What Pi's codemode tool adds to the system prompt (`codemodeToolSystemPromptContribution` of
+ * pi-coding-agent 1.10.0, MIT), word for word: its line among the tools, and the rule on when to
+ * use it.
+ */
+export const CODEMODE_PROMPT = {
+	snippet: 'Run JavaScript that calls other tools',
+	guidelines: [
+		'Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.',
+	],
+} as const;
+
+/**
+ * The body of the `<codemode>` section of an agent's system prompt, which follows the Custom
+ * system prompt, or an agent's own, whatever it says; empty when `codemode` is not among `tools`,
+ * the agent's tool list (blocked, or deferred and not found yet). Pi puts the snippet with the
+ * other tools and the guideline with the rules of its default prompt, and lists in this section
+ * the tools scripts can call that the model is not offered; every tool a script can call here is
+ * one the model is offered.
+ */
+export function codemodeSection(tools: readonly { name: string }[]): string {
+	if (!tools.some((t) => t.name === CODEMODE_NAME)) return '';
+	return [
+		`- ${CODEMODE_NAME}: ${CODEMODE_PROMPT.snippet}`,
+		...CODEMODE_PROMPT.guidelines.map((g) => `- ${g}`),
+	].join('\n');
+}
 
 export interface ScriptHost {
 	/** The tools a script may call: the other tools of the agent that runs it. */
@@ -178,7 +207,7 @@ export function createCodemodeTool(deps: {
 		label: 'Script',
 		description: DESCRIPTION,
 		parameters: Type.Object({
-			code: Type.String({ minLength: 1, description: 'The body of an async function.' }),
+			code: Type.String({ minLength: 1, description: 'Raw JavaScript source.' }),
 		}),
 		// A script may write, and the order of what it does matters as a write's does.
 		executionMode: 'sequential',

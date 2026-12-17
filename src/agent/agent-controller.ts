@@ -28,7 +28,7 @@ import type {
 	SessionMetadata,
 } from '../session/session-types';
 import type { SecretStore } from '../storage/secret-store';
-import { CODEMODE_NAME, type ScriptHost } from '../tools/codemode';
+import { CODEMODE_NAME, codemodeSection, type ScriptHost } from '../tools/codemode';
 import { loadImage, type ScratchReader } from '../tools/media';
 import { withFileMutationQueue } from '../tools/mutation-queue';
 import { isBinaryPath, isWritableHiddenPath } from '../tools/path-policy';
@@ -536,6 +536,7 @@ export class AgentController {
 			systemPrompt: systemPromptOf(s),
 			vaultAgentsMd: agentsMd,
 			skillCatalog: this.deps.skillCatalog(),
+			codemode: codemodeSection(this.exposedTools()),
 		});
 	}
 
