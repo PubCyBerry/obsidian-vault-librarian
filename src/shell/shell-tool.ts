@@ -96,6 +96,11 @@ export function terminalText(out: string): string {
 	});
 }
 
+/** The time in base 36: no two openings of a conversation share it, also across restarts. */
+function openingMark(): string {
+	return Date.now().toString(36);
+}
+
 /**
  * The shell for one conversation. The limits belong to the `Bash` instance, so each call builds
  * one with its own deadline, but the filesystem is kept: `/tmp` survives from call to call.
@@ -106,6 +111,12 @@ export class ShellSession {
 	private call: { id: string; signal?: AbortSignal } = { id: 'shell' };
 	private writes = 0;
 	private saved = 0;
+	/**
+	 * Part of the name of each scratch file saved for a script, new each time a conversation opens:
+	 * its log names the pictures it showed, which come back from /tmp with every request, so a file
+	 * of the conversation opened again must not take the name of one from before.
+	 */
+	private opening = openingMark();
 	/** Notes changed by the command now running, with the snapshot id opened for each. */
 	private readonly pending = new Map<string, string>();
 	/**
@@ -120,6 +131,7 @@ export class ShellSession {
 	reset(): void {
 		this.fs = null;
 		this.saved = 0;
+		this.opening = openingMark();
 	}
 
 	private filesystem(): VaultFs {
@@ -301,15 +313,16 @@ export class ShellSession {
 	}
 
 	/**
-	 * Writes a scratch file under /tmp, numbered as the shell's own long outputs are, so read and
-	 * the shell open it: a codemode script's long output or image. Returns its path.
+	 * Writes a scratch file under /tmp, numbered as the shell's own long outputs are and marked with
+	 * this opening of the conversation, so read and the shell open it: a codemode script's long
+	 * output or image. Returns its path.
 	 */
 	async saveScratch(
 		prefix: string,
 		extension: string,
 		data: string | Uint8Array,
 	): Promise<string> {
-		const path = `/tmp/${prefix}-${++this.saved}${extension}`;
+		const path = `/tmp/${prefix}-${this.opening}-${++this.saved}${extension}`;
 		await this.filesystem().writeFile(path, data);
 		return path;
 	}

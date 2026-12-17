@@ -1,5 +1,5 @@
 import type { App } from 'obsidian';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cliHandlers } from '../src/shell/commands';
 import { CurlUsageError, parseCurl } from '../src/shell/curl';
 import { aroundOf, spread, widenRepeats } from '../src/shell/grep';
@@ -658,7 +658,7 @@ describe('the bash tool result (LIB-TEST-267)', () => {
 	it('a file a codemode script saved under /tmp is read by read and by the shell', async () => {
 		const { session, run, app } = shell();
 		const path = await session.saveScratch('codemode', '.txt', 'line one\nline two');
-		expect(path).toBe('/tmp/codemode-1.txt');
+		expect(path).toMatch(/^\/tmp\/codemode-[0-9a-z]+-1\.txt$/);
 		expect(await run(`tail -1 ${path}`)).toBe('line two');
 		const read = createReadTool({
 			app: app as unknown as App,
@@ -670,6 +670,14 @@ describe('the bash tool result (LIB-TEST-267)', () => {
 			path,
 			lines: [{ text: 'line two' }],
 		});
+		// Opened again, after a restart too, the conversation names its files apart from those
+		// its log names, whose pictures come back from /tmp with each request.
+		const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+		session.reset();
+		const again = await session.saveScratch('codemode', '.png', new Uint8Array([1]));
+		now.mockRestore();
+		expect(again).toMatch(/^\/tmp\/codemode-[0-9a-z]+-1\.png$/);
+		expect(again.replace('.png', '')).not.toBe(path.replace('.txt', ''));
 	});
 
 	it('LIB-TEST-270, LIB-TEST-284: writes and removes agent definitions and skills, and nothing else hidden', async () => {
