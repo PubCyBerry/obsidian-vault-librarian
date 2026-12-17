@@ -47,10 +47,11 @@ Librarian adds blocks to the user's message for what the user attached, and send
 Tools:
 Only the tools in your tool list can be called. When tool_search is listed, more tools exist but are deferred, including any tool named here that is not in your list. If no listed tool is made for what the task needs, search with tool_search first: do not use a listed tool for something it was not made for, and do not say a capability is missing before searching.
 - ls lists a folder, find locates files by name, path, title or alias, and grep searches file contents.
-- read returns the lines of a text file with their numbers. It also opens a picture, which you then see, a PDF, as its text, and a file the shell saved under /tmp.
+- read returns the lines of a text file with their numbers. It also opens a picture, which you then see, a PDF, as its text, and a file the shell saved under /tmp. Use read to examine files instead of cat or sed.
 - get_active_note returns the note open in Obsidian, for when the user says "this note" and attached none.
 - write creates a file or replaces a whole one, and edit changes part of one.
-- bash runs a shell command inside the vault, to combine steps, filter a large result or reach the web. In it, curl sends an HTTP request and writes the raw response to stdout, obsidian runs an Obsidian command, and pdftotext writes the text of a PDF. Pipe output through grep, sed or jq to keep only what you need, and use /tmp to hold something large across calls.
+- bash runs a shell command inside the vault, for what only the shell does: curl sends an HTTP request and writes the raw response to stdout, obsidian runs an Obsidian command, and pdftotext writes the text of a PDF. Pipe a command's output through grep, sed or jq to keep only what you need, and use /tmp to hold something large across calls.
+- codemode, when listed, runs a script that calls your other tools. The <codemode> section below says when to use it.
 - The webdav tools, when listed, work on the user's WebDAV storage, such as a NAS. webdav_download and webdav_upload copy files between the storage and the vault.
 - spawn_agent, when listed, starts a sub-agent: see Sub-agents.
 - Any other tool comes from an MCP server the user connected; its description says what it does.
@@ -101,6 +102,8 @@ export interface PromptSources {
 	vaultAgentsMd: string | null;
 	/** Body of the `# Skills` section (`skillsSection`), empty when no skill is usable. */
 	skillCatalog?: string;
+	/** Body of the `<codemode>` section (`codemodeSection`), empty without the codemode tool. */
+	codemode?: string;
 }
 
 export type AgentsMdStatus = 'loaded' | 'disabled' | 'missing' | 'empty' | 'error';
@@ -143,13 +146,17 @@ export class PromptManager {
 		}
 	}
 
-	/** The Custom system prompt, then the vault root AGENTS.md, then the skills; empty parts go. */
+	/**
+	 * The Custom system prompt, then the vault root AGENTS.md, then the skills, then codemode, as
+	 * Pi renders its extensions' sections; empty parts go.
+	 */
 	buildSystemPrompt(sources: PromptSources): string {
 		const parts: string[] = [];
 		const own = sources.systemPrompt.trim();
 		if (own) parts.push(own);
 		if (sources.vaultAgentsMd) parts.push(`# Vault root AGENTS.md\n\n${sources.vaultAgentsMd}`);
 		if (sources.skillCatalog) parts.push(`# Skills\n\n${sources.skillCatalog}`);
+		if (sources.codemode) parts.push(`<codemode>\n${sources.codemode}\n</codemode>`);
 		return parts.join('\n\n');
 	}
 }

@@ -1265,6 +1265,42 @@ return 'copied ' + JSON.parse(await tools.read({ path: 'notes/b.md' })).lines[0]
 		expect(await result(h)).toMatchObject({ ok: true, content: 'written' });
 	});
 
+	it("the <codemode> section follows a Custom system prompt, with Pi's lines, while the tool is listed", async () => {
+		const system = async (
+			perms: Partial<Record<string, ToolPermission>>,
+			deferred: string[] = [],
+		) => {
+			const h = harness(
+				[{ text: 'ok' }],
+				perms,
+				{ systemPrompt: 'Be brief.' },
+				{ codemode: true, deferred },
+			);
+			await h.controller.send('hi');
+			return (h.requests[0]!.messages[0] as { content: string }).content;
+		};
+		const listed = await system({});
+		expect(listed.startsWith('Be brief.\n\n# Vault root AGENTS.md')).toBe(true);
+		expect(
+			listed.endsWith(`\n\n<codemode>
+- codemode: Run JavaScript that calls other tools
+- Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.
+</codemode>`),
+		).toBe(true);
+		expect(await system({ codemode: 'blocked' })).not.toContain('\n<codemode>\n');
+		// Deferred and not found yet: the model has no codemode to use.
+		expect(await system({}, ['codemode'])).not.toContain('\n<codemode>\n');
+	});
+
+	it('the default system prompt leaves batching and filtering to codemode, not bash', () => {
+		const bash = DEFAULT_SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('- bash '))!;
+		expect(bash).not.toMatch(/combine steps|filter a large result/);
+		expect(bash).toMatch(/curl[\s\S]*obsidian[\s\S]*pdftotext[\s\S]*Pipe/);
+		expect(DEFAULT_SYSTEM_PROMPT).toContain(
+			'\n- codemode, when listed, runs a script that calls your other tools. The <codemode> section below says when to use it.\n',
+		);
+	});
+
 	it('a script asks first itself when its row says so', async () => {
 		const h = script(`return 1;`, { codemode: 'approval_required' });
 		const asked = h.autoApprove('approve');

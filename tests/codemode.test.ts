@@ -135,6 +135,29 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 		expect((await run('1 + 1;')).text).toBe('The script gave no output.');
 	});
 
+	it('has what the description promises: `_` for other characters, ALL_TOOLS, exit()', async () => {
+		const description = createCodemodeTool({
+			host: () => ({ tools: [], call: async () => ({}) as AgentToolCallOutcome }),
+			spawn: nodeScriptWorker,
+		}).description;
+		// What scripts here do not have is not offered (PR 2 brings them).
+		for (const missing of ['api(', 'image(', 'store(', '@options']) {
+			expect(description).not.toContain(missing);
+		}
+		const { run } = script();
+		const out = await run(
+			`text(await tools.srv__get_page({ id: 1 }));
+			text(JSON.stringify(ALL_TOOLS[2]));
+			try { await tools.nothing({}); } catch (e) { text(e.name); }
+			exit();
+			text('never');`,
+		);
+		expect(out).toMatchObject({
+			text: '{"id":1}\n{"name":"srv__get_page","description":"srv__get-page tool"}\nTypeError',
+			isError: false,
+		});
+	});
+
 	it('a failed call throws in the script, and a script that does not catch it fails', async () => {
 		const refuse = () => ({ text: 'Tool blocked by settings', isError: true });
 		const caught = await script(refuse).run(
