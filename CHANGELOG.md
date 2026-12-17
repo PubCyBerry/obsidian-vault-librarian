@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.25.0](https://github.com/PubCyBerry/obsidian-vault-librarian/compare/2.24.0...2.25.0) (2026-12-17)
+
+
+### Features
+
+* reach MCP tools from codemode scripts, with Pi's tool exposures ([#108](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/108)) ([20895d4](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/20895d439027c60c4afa5cde225843f3583769f2))
+* run codemode scripts as Pi does: its globals, structured results and result layout ([#107](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/107)) ([646034e](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/646034e4bde4fe7e38e1b6610829bb40c6c85e7e))
+* tell the model when to write a codemode script, after a custom system prompt too ([#105](https://github.com/PubCyBerry/obsidian-vault-librarian/issues/105)) ([4c8048d](https://github.com/PubCyBerry/obsidian-vault-librarian/commit/4c8048de85ecbd658202a9c376a9098e8e28f5b1))
+
 ## [2.24.0](https://github.com/PubCyBerry/obsidian-vault-librarian/compare/2.23.4...2.24.0) (2026-12-16)
 
 
