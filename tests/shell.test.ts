@@ -1,10 +1,12 @@
 import type { App } from 'obsidian';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cliHandlers } from '../src/shell/commands';
 import { CurlUsageError, parseCurl } from '../src/shell/curl';
 import { aroundOf, spread, widenRepeats } from '../src/shell/grep';
 import { createShellTool, ShellSession, terminalText } from '../src/shell/shell-tool';
 import { latin1, normalizeShellPath } from '../src/shell/vault-fs';
+import { createReadTool } from '../src/tools/registry';
+import { DEFAULT_SETTINGS } from '../src/types';
 import { FakeApp } from './fake-app';
 import { Platform, pdfJsMock, requestUrlMock } from './obsidian-stub';
 
@@ -630,6 +632,52 @@ describe('the bash tool result (LIB-TEST-267)', () => {
 			undefined,
 		);
 		expect((result.content[0] as { text: string }).text).toBe('a "b"\nc\n');
+	});
+
+	it("gives a codemode script Pi's bash result: the whole output, the exit code, the time", async () => {
+		const { session } = shell();
+		const tool = createShellTool(session);
+		const ok = await tool.execute('c1', { command: 'echo hi' } as never, undefined);
+		expect(ok.structuredContent).toMatchObject({
+			output: 'hi\n',
+			truncated: false,
+			exit_code: 0,
+		});
+		expect(ok.structuredContent).toHaveProperty('wall_time_seconds', expect.any(Number));
+		const failed = await tool.execute('c2', { command: 'echo no; exit 3' } as never, undefined);
+		expect((failed.content[0] as { text: string }).text).toBe('Exit code: 3\nno\n');
+		expect(failed.structuredContent).toMatchObject({ output: 'no\n', exit_code: 3 });
+		// Past what the model gets, a script still gets all of it.
+		const long = await tool.execute('c3', { command: 'seq 1 20000' } as never, undefined);
+		expect((long.content[0] as { text: string }).text).toContain('/tmp/bash-1.out');
+		const whole = long.structuredContent as { output: string; truncated: boolean };
+		expect(whole.truncated).toBe(false);
+		expect(whole.output.split('\n')).toHaveLength(20001);
+	});
+
+	it('a file a codemode script saved under /tmp is read by read and by the shell', async () => {
+		const { session, run, app } = shell();
+		const path = await session.saveScratch('codemode', '.txt', 'line one\nline two');
+		expect(path).toMatch(/^\/tmp\/codemode-[0-9a-z]+-1\.txt$/);
+		expect(await run(`tail -1 ${path}`)).toBe('line two');
+		const read = createReadTool({
+			app: app as unknown as App,
+			settings: () => DEFAULT_SETTINGS,
+			scratch: (p) => session.scratch(p),
+		});
+		const result = await read.execute('r', { path, offset: 2 } as never, undefined);
+		expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({
+			path,
+			lines: [{ text: 'line two' }],
+		});
+		// Opened again, after a restart too, the conversation names its files apart from those
+		// its log names, whose pictures come back from /tmp with each request.
+		const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+		session.reset();
+		const again = await session.saveScratch('codemode', '.png', new Uint8Array([1]));
+		now.mockRestore();
+		expect(again).toMatch(/^\/tmp\/codemode-[0-9a-z]+-1\.png$/);
+		expect(again.replace('.png', '')).not.toBe(path.replace('.txt', ''));
 	});
 
 	it('LIB-TEST-270, LIB-TEST-284: writes and removes agent definitions and skills, and nothing else hidden', async () => {

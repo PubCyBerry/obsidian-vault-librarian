@@ -314,6 +314,10 @@ export default class LibrarianPlugin extends Plugin {
 								const server = this.mcpServerNameOf(name);
 								return server ? untrustedPrefix(server) : null;
 							},
+							namespaceOf: (name) => this.mcpNamespaceOf(name),
+							save: (prefix, extension, data) =>
+								shell.saveScratch(prefix, extension, data),
+							resultChars: () => resultBudget(this.settings),
 						}),
 						// With the agents it can start listed in its description.
 						...(agents.length
@@ -663,6 +667,19 @@ export default class LibrarianPlugin extends Plugin {
 		if (sep < 0) return null;
 		const id = toolName.slice(0, sep);
 		return this.settings.mcpServers.find((s) => s.id === id)?.name ?? id;
+	}
+
+	/**
+	 * The namespace of an MCP tool in a codemode script's `api()`: its server's id, which starts
+	 * the tool's name, also found by the server's name.
+	 */
+	mcpNamespaceOf(toolName: string): { name: string; aliases: string[] } | undefined {
+		const sep = toolName.indexOf('__');
+		if (sep < 0) return undefined;
+		const id = toolName.slice(0, sep);
+		const server = this.settings.mcpServers.find((s) => s.id === id);
+		if (!server) return undefined;
+		return { name: id, aliases: server.name === id ? [] : [server.name] };
 	}
 
 	/**

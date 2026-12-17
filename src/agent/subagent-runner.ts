@@ -12,8 +12,13 @@ import {
 	toPiModel,
 } from '../provider/provider-manager';
 import { replay } from '../session/session-manager';
-import type { AgentOutcome, SessionEvent, SessionEventInput } from '../session/session-types';
-import { codemodeSection } from '../tools/codemode';
+import type {
+	AgentOutcome,
+	IndexedEvent,
+	SessionEvent,
+	SessionEventInput,
+} from '../session/session-types';
+import { codemodeSection, withScriptOutputs } from '../tools/codemode';
 import { resultBudget } from '../tools/registry';
 import type { ThinkingLevel } from '../types';
 import { wasHiddenSince, whenVisible } from '../visibility';
@@ -42,6 +47,7 @@ import {
 	RETRY_DELAY_MS,
 	resultImages,
 	resultNestedCalls,
+	resultStore,
 	rewriteProviderError,
 	textOf,
 	withErrorPrefix,
@@ -64,10 +70,13 @@ export class SubagentRunner {
 	private readonly slots: Slots;
 	/** Which sub-agent made a call, for the approvals its shell commands ask for. */
 	private readonly callOwner = new Map<string, SubagentState>();
-	/** The Pi agent each sub-agent runs as and the tools it has now, for the calls a script makes inside it. */
+	/**
+	 * The Pi agent each sub-agent runs as, the tools it has now and its log, for the calls a script
+	 * makes inside it and what its `load()` reads.
+	 */
 	private readonly piAgents = new WeakMap<
 		SubagentState,
-		{ agent: Agent; tools: () => AgentTool[] }
+		{ agent: Agent; tools: () => AgentTool[]; events: () => IndexedEvent[] }
 	>();
 	/** The agents at work, each by the promise of its end. */
 	private readonly working = new Set<Promise<void>>();
@@ -92,7 +101,9 @@ export class SubagentRunner {
 	}
 
 	/** The Pi agent and tools of the sub-agent that made a call; undefined for a call of the main agent. */
-	piAgentOf(toolCallId: string): { agent: Agent; tools: () => AgentTool[] } | undefined {
+	piAgentOf(
+		toolCallId: string,
+	): { agent: Agent; tools: () => AgentTool[]; events: () => IndexedEvent[] } | undefined {
 		const state = this.callOwner.get(toolCallId);
 		return state && this.piAgents.get(state);
 	}
@@ -356,7 +367,11 @@ export class SubagentRunner {
 				c.deps.readsOnly ?? (() => false),
 			).filter((t) => t.name !== SPAWN_AGENT_NAME);
 		const prompt = await this.agentPrompt(def, state.title, tools());
-		const leading = createInitialSystemMessage(prompt, tools().map(toToolDeclaration));
+		const offered = () => withScriptOutputs(tools());
+		const leading = createInitialSystemMessage(
+			prompt,
+			(await offered()).map(toToolDeclaration),
+		);
 		const history = prior.length
 			? await c.deps.context.project({ events: prior, model, scratch: c.deps.scratch })
 			: forked;
@@ -370,7 +385,7 @@ export class SubagentRunner {
 			initialState: {
 				model,
 				thinkingLevel: level,
-				tools: tools(),
+				tools: await offered(),
 				messages: leading ? [leading, ...history] : history,
 			},
 			streamFn: (m, context, options) =>
@@ -406,11 +421,11 @@ export class SubagentRunner {
 				(ctx.toolResults.length > 0 && this.contextFull(ctx.message, model, limits))
 					? { action: 'end' }
 					: undefined,
-			prepareNextTurnWithContext: (ctx) => ({
-				context: { messages: ctx.context.messages, tools: tools() },
+			prepareNextTurnWithContext: async (ctx) => ({
+				context: { messages: ctx.context.messages, tools: await offered() },
 			}),
 		});
-		this.piAgents.set(state, { agent, tools });
+		this.piAgents.set(state, { agent, tools, events: () => state.events });
 		agent.subscribe(async (event) => {
 			if (event.type === 'turn_start') requestStart = Date.now();
 			else if (
@@ -562,10 +577,11 @@ export class SubagentRunner {
 				toolCallId: m.toolCallId,
 				name: m.toolName,
 				ok: !m.isError,
-				content: withErrorPrefix(textOf(m.content), m.isError),
+				content: withErrorPrefix(textOf(m.content), m.isError, m.toolName),
 				truncated: this.c.truncatedResults.delete(m.toolCallId),
 				...resultImages(m),
 				...resultNestedCalls(m),
+				...resultStore(m),
 			});
 		}
 	}

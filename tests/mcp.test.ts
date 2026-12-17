@@ -20,6 +20,7 @@ import {
 	oauthSecretId,
 	serverIdFromState,
 } from '../src/mcp/oauth-provider';
+import { createMcpResultSchema } from '../src/mcp/result-schema';
 import { ToolPermissionManager } from '../src/permissions/tool-permission-manager';
 import { PASSPHRASE_ID, SecretStore } from '../src/storage/secret-store';
 import { mergeSettings } from '../src/types';
@@ -541,12 +542,35 @@ describe('servers that will not register this app (LIB-TEST-214)', () => {
 	 * Figma answers the registration with a bare 403; Google has no registration endpoint and lists
 	 * its tools without a token but asks for one on every call.
 	 */
-	function fakeServer(kind: 'refuses' | 'no-registration' | 'registers'): typeof fetch {
+	function fakeServer(
+		kind: 'refuses' | 'no-registration' | 'registers' | 'answers',
+	): typeof fetch {
 		return (async (input: string | URL, init?: RequestInit) => {
 			const url = String(input);
 			if (url === MCP && init?.method === 'GET') return new Response(null, { status: 405 });
 			if (url === MCP) {
-				const message = JSON.parse(String(init?.body)) as { id?: number; method: string };
+				const message = JSON.parse(String(init?.body)) as {
+					id?: number;
+					method: string;
+					params?: { arguments?: { fail?: boolean } };
+				};
+				// A server that answers calls: an error with a structured result, or one with _meta.
+				if (kind === 'answers' && message.method === 'tools/call')
+					return json({
+						jsonrpc: '2.0',
+						id: message.id,
+						result: message.params?.arguments?.fail
+							? {
+									isError: true,
+									content: [{ type: 'text', text: 'No such event.' }],
+									structuredContent: { code: 404 },
+								}
+							: {
+									content: [{ type: 'text', text: '2 events' }],
+									structuredContent: { events: 2 },
+									_meta: { trace: 'x' },
+								},
+					});
 				if (kind === 'refuses' || message.method === 'tools/call') return unauthorized();
 				if (message.method === 'initialize')
 					return json({
@@ -563,7 +587,13 @@ describe('servers that will not register this app (LIB-TEST-214)', () => {
 						jsonrpc: '2.0',
 						id: message.id,
 						result: {
-							tools: [{ name: 'list_events', inputSchema: { type: 'object' } }],
+							tools: [
+								{
+									name: 'list_events',
+									inputSchema: { type: 'object' },
+									...(kind === 'answers' ? { outputSchema: EVENTS_SCHEMA } : {}),
+								},
+							],
 						},
 					});
 				return new Response(null, { status: 202 });
@@ -604,6 +634,35 @@ describe('servers that will not register this app (LIB-TEST-214)', () => {
 			return new Response('not found', { status: 404 });
 		}) as typeof fetch;
 	}
+
+	const EVENTS_SCHEMA = {
+		type: 'object',
+		properties: { events: { type: 'number' } },
+		required: ['events'],
+	};
+
+	it('a codemode script gets the whole result of an MCP tool, also of one that reports an error', async () => {
+		globalThis.fetch = fakeServer('answers');
+		const manager = managerFor();
+		await manager.connect('srv');
+		const tool = manager.tools().find((t) => t.name === 'srv__list_events')!;
+		expect(tool.outputSchema).toEqual(createMcpResultSchema(EVENTS_SCHEMA));
+		const ok = await tool.execute('a', {}, undefined);
+		// The model reads the text, marked; a script gets the result without _meta.
+		expect(ok.content).toEqual([
+			{ type: 'text', text: `${untrustedPrefix('Server')}2 events` },
+		]);
+		expect(ok.structuredContent).toEqual({
+			content: [{ type: 'text', text: '2 events' }],
+			structuredContent: { events: 2 },
+		});
+		const failed = await tool.execute('b', { fail: true }, undefined);
+		expect(failed).toMatchObject({
+			isError: true,
+			content: [{ type: 'text', text: 'No such event.' }],
+			structuredContent: { isError: true, structuredContent: { code: 404 } },
+		});
+	});
 
 	/** What the fake token endpoint received, newest last. */
 	const tokenRequests: { authorization: string | null; body: URLSearchParams }[] = [];

@@ -1,6 +1,11 @@
 import type { AssistantMessage, NestedToolCallRecord, TextContent } from '@earendil-works/pi-ai';
 import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow';
-import type { ResponsesReplay, StoredToolCall, StoredUsage } from '../session/session-types';
+import type {
+	IndexedEvent,
+	ResponsesReplay,
+	StoredToolCall,
+	StoredUsage,
+} from '../session/session-types';
 import { RESPONSES_API } from '../types';
 import { appIsHidden } from '../visibility';
 
@@ -153,12 +158,50 @@ export function resultNestedCalls(m: { details?: unknown }): {
 	return Array.isArray(calls) && calls.length ? { nestedCalls: calls } : {};
 }
 
+/** The keys a codemode script changed with `store()`, for the session log. */
+export function resultStore(m: { details?: unknown }): {
+	store?: { set: Record<string, unknown>; delete: string[] };
+} {
+	const store = (m.details as { store?: { set?: unknown; delete?: unknown } } | undefined)?.store;
+	return store &&
+		typeof store.set === 'object' &&
+		store.set !== null &&
+		Array.isArray(store.delete)
+		? {
+				store: {
+					set: store.set as Record<string, unknown>,
+					delete: store.delete.filter((k): k is string => typeof k === 'string'),
+				},
+			}
+		: {};
+}
+
+/**
+ * What a codemode script's `load()` reads: the writes of the scripts before it, oldest first, on
+ * the path `events` hold (rewound ones are not among them).
+ */
+export function scriptStore(events: readonly IndexedEvent[]): Record<string, unknown> {
+	const store = new Map<string, unknown>();
+	for (const { event } of events) {
+		if (event.type !== 'tool_result' || !event.store) continue;
+		for (const key of event.store.delete) store.delete(key);
+		for (const [key, value] of Object.entries(event.store.set)) store.set(key, value);
+	}
+	return Object.fromEntries(store);
+}
+
 export function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export function withErrorPrefix(text: string, isError: boolean): string {
-	return isError && !text.startsWith('Error:') ? `Error: ${text}` : text;
+/**
+ * A failed result as the model reads it: `Error:` first, except a codemode script's that has Pi's
+ * header, which says `Script failed` (after the marks of the MCP servers it called).
+ */
+export function withErrorPrefix(text: string, isError: boolean, toolName?: string): string {
+	if (!isError || text.startsWith('Error:')) return text;
+	if (toolName === 'codemode' && /(^|\n)Script failed\nWall time /.test(text)) return text;
+	return `Error: ${text}`;
 }
 
 /**
