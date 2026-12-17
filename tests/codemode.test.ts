@@ -223,9 +223,10 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 	});
 
 	it("has Pi's globals: `_` for other characters, ALL_TOOLS with declarations, api(), exit()", async () => {
-		const { run } = script();
+		const { run, made } = script();
 		const out = await run(
 			`text(await tools.srv__get_page({ id: 1 }));
+			await tools.SRV__GetPage({ id: 2 });
 			text(ALL_TOOLS[2].name + ' ' + ALL_TOOLS[2].description.includes('declare const tools: { srv__get_page('));
 			text(await api('Srv'));
 			try { await tools.nothing({}); } catch (e) { text(e.name); }
@@ -248,6 +249,11 @@ describe('codemode sandbox (LIB-TEST-334)', () => {
 			head: 'Script completed',
 			isError: false,
 		});
+		// A name that differs only in case and punctuation calls the one tool it can mean.
+		expect(made.map((c) => [c.name, c.args])).toEqual([
+			['srv__get-page', { id: 1 }],
+			['srv__get-page', { id: 2 }],
+		]);
 	});
 
 	it('a tool with an output schema resolves to its structured result, also one that reports a failure', async () => {
